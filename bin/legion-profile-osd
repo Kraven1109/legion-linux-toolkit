@@ -47,9 +47,15 @@ from legion_core import (
     ICON_DIR,
     IPC_SOCKET_PATH,
     ensure_gui_environment,
+    get_cross_load_profile_config,
     is_ac_online,
+    is_bridge_fallback_edid,
+    is_nvidia_gpu_suspended,
     load_config,
     sync_rapl_mmio,
+    sync_tcc_offset,
+    write_cross_load_state,
+    write_rapl_mmio_watts,
 )
 
 KBD_SYMLINK = "/dev/input/by-path/pci-0000:80:14.0-usb-0:4:1.0-event-kbd"
@@ -588,6 +594,7 @@ class WaylandIdleDpmsGuard:
         self._pinned_connectors = set()    # {/sys/class/drm/.../status}
         self._pinned_state = {}            # {connector_name: (pre_sleep_wl_width, had_edid_bool)}
         self._reprobing_connectors = set() # {connector_name} currently undergoing off->detect
+        self._bridge_reprobe_ts = {}       # {connector_name: monotonic_ts} cooldown for bridge stub EDIDs
         self._wake_guard_until = 0.0       # short safety ceiling for _reprobing_connectors
         self._in_s3_sleep = False
         self._last_s3_resume_ts = 0.0
@@ -829,11 +836,11 @@ class WaylandIdleDpmsGuard:
                 if "-eDP-" in p:
                     continue
                 cname = os.path.basename(os.path.dirname(p)).split("-", 1)[-1]
-                sp, edid_len, _ = self._read_sysfs_connector_health(cname)
+                sp, edid_len, _, bridge_stub = self._read_sysfs_connector_health(cname)
                 if sp:
                     # Record true wl_output active width (0 if unknown — never guessed from max_mode)
-                    # and whether the connector actually exposed an EDID before sleep.
-                    state[cname] = (wl_widths.get(cname, 0), edid_len >= 128)
+                    # and whether the connector actually exposed a real (non-bridge-stub) EDID before sleep.
+                    state[cname] = (wl_widths.get(cname, 0), edid_len >= 128 and not bridge_stub)
             with self._lock:
                 self._pinned_state = state
 
@@ -847,7 +854,8 @@ class WaylandIdleDpmsGuard:
     def _read_sysfs_connector_health(name: str):
         """
         Reads kernel DRM sysfs directly for an external connector (0 subprocesses).
-        Returns (status_path, edid_bytes, max_mode_width_px) or (None, -1, -1) if not connected/writable.
+        Returns (status_path, edid_bytes, max_mode_width_px, bridge_stub_title)
+        or (None, -1, -1, None) if not connected/writable.
         """
         for sp in sorted(glob.glob(f"/sys/class/drm/card*-{name}/status")):
             if not os.access(sp, os.W_OK):
@@ -860,11 +868,15 @@ class WaylandIdleDpmsGuard:
                 continue
             conn_dir = os.path.dirname(sp)
             edid_len = -1
+            bridge_stub = None
             edid_p = os.path.join(conn_dir, "edid")
             if os.path.isfile(edid_p):
                 try:
                     with open(edid_p, "rb") as f:
-                        edid_len = len(f.read())
+                        raw_edid = f.read()
+                    edid_len = len(raw_edid)
+                    if edid_len >= 128:
+                        bridge_stub = is_bridge_fallback_edid(raw_edid)
                 except Exception:
                     pass
             max_w = 0
@@ -879,16 +891,28 @@ class WaylandIdleDpmsGuard:
                                 max_w = max(max_w, int(m.group(1)))
                 except Exception:
                     pass
-            return sp, edid_len, max_w
-        return None, -1, -1
+            return sp, edid_len, max_w, bridge_stub
+        return None, -1, -1, None
 
-    def _trigger_edid_reprobe(self, name: str, status_path: str, reason: str):
+    def _trigger_edid_reprobe(
+        self,
+        name: str,
+        status_path: str,
+        reason: str,
+        pre_delay: float = 0.0,
+        off_duration: float = 0.6,
+    ):
         with self._lock:
             if name in self._reprobing_connectors:
                 return
             self._pinned_state.pop(name, None)
             self._reprobing_connectors.add(name)
             self._wake_guard_until = time.monotonic() + 10.0
+            if self._pre_sleep_external_only is None:
+                cur_ext_only, cur_edps = self._detect_external_only_topology()
+                if cur_ext_only:
+                    self._pre_sleep_external_only = True
+                    self._pre_sleep_edp_names = cur_edps
             preserve_ext_only = bool(self._pre_sleep_external_only)
             if preserve_ext_only:
                 self._topology_guard_until = max(self._topology_guard_until, time.monotonic() + 10.0)
@@ -896,10 +920,12 @@ class WaylandIdleDpmsGuard:
         def _do_reprobe():
             try:
                 print(f"[DISPLAY/IDLE] {name} woke in fallback state ({reason}) ➔ forcing EDID reprobe", flush=True)
+                if pre_delay > 0.0:
+                    time.sleep(pre_delay)
                 with open(status_path, "w") as f:
                     f.write("off")
-                # 0.6s ensures KWin tears down any stale no-EDID output UUID before re-detecting the real EDID
-                time.sleep(0.6)
+                # 0.6-0.8s ensures KWin tears down stale/bridge UUIDs and DP-to-HDMI bridges re-read downstream DDC
+                time.sleep(off_duration)
                 with open(status_path, "w") as f:
                     f.write("detect")
             except Exception as e:
@@ -909,7 +935,7 @@ class WaylandIdleDpmsGuard:
                 return
 
             if preserve_ext_only:
-                # KWin may auto-enable eDP-* during the 0.6s 'off' gap; once the external display
+                # KWin may auto-enable eDP-* during the 'off' gap; once the external display
                 # comes back with a healthy EDID, restore External-Only topology and clear any stuck dimming.
                 def _post_reprobe_restore():
                     with self._lock:
@@ -958,19 +984,25 @@ class WaylandIdleDpmsGuard:
           2. KWin mode table is stale vs kernel EDID: edid_len >= 128 and 0 < kwin_max_w < sysfs_max_w.
           3. Active output width actually dropped below recorded pre-sleep active width: 0 < wl_width < prev_w.
           4. KWin kept a phantom no-EDID output UUID despite valid kernel EDID (>= 128B), breaking DDC/CI matching.
+          5. DP/USB-C-to-HDMI bridge chip served a synthetic placeholder EDID (e.g. 'ITE DP2HDMI 1760'),
+             rate-limited by a 30s per-connector cooldown so unplugged/powered-off monitors never loop.
         """
         if self.is_sleeping_or_idle:
             return
         if not name or name.startswith("eDP"):
             return
+        now = time.monotonic()
         with self._lock:
             if name in self._reprobing_connectors:
                 return
             pinned = self._pinned_state.get(name)
+            last_bridge_ts = self._bridge_reprobe_ts.get(name, 0.0)
 
         prev_w, prev_had_edid = pinned if pinned is not None else (0, True)
 
-        status_path, edid_len, max_mode_w = self._read_sysfs_connector_health(name)
+        health = self._read_sysfs_connector_health(name)
+        status_path, edid_len, max_mode_w = health[0], health[1], health[2]
+        bridge_stub = health[3] if len(health) > 3 else None
         if not status_path:
             return
 
@@ -978,8 +1010,9 @@ class WaylandIdleDpmsGuard:
         kwin_stale = (edid_len >= 128) and (0 < kwin_max_w < max_mode_w)
         res_dropped = (prev_w > 0) and (0 < wl_width < prev_w)
         kwin_phantom_uuid = (edid_len >= 128) and kwin_no_edid
+        bridge_fallback = bool(bridge_stub) and (now - last_bridge_ts >= 30.0)
 
-        if edid_lost or kwin_stale or res_dropped or kwin_phantom_uuid:
+        if edid_lost or kwin_stale or res_dropped or kwin_phantom_uuid or bridge_fallback:
             reasons = []
             if edid_lost:
                 reasons.append(f"edid=0B, sysfs_max={max_mode_w}px")
@@ -989,7 +1022,17 @@ class WaylandIdleDpmsGuard:
                 reasons.append(f"active={wl_width}px < pre_sleep={prev_w}px")
             if kwin_phantom_uuid:
                 reasons.append(f"kwin_uuid_missing_edid (sysfs_edid={edid_len}B)")
-            self._trigger_edid_reprobe(name, status_path, "; ".join(reasons))
+            if bridge_fallback:
+                reasons.append(f"bridge_stub_edid='{bridge_stub}'")
+                with self._lock:
+                    self._bridge_reprobe_ts[name] = now
+            self._trigger_edid_reprobe(
+                name,
+                status_path,
+                "; ".join(reasons),
+                pre_delay=0.8 if bridge_fallback else 0.0,
+                off_duration=0.8 if bridge_fallback else 0.6,
+            )
             return
 
         # Only clear _pinned_state once deferred wake verification confirms KWin + sysfs agree
@@ -1303,19 +1346,31 @@ class WaylandIdleDpmsGuard:
             #  a) kernel/monitor AUX takes ~0.3-1.6s to finish detect/modeset
             #  b) kernel recovers EDID on 'detect' while KWin stays stuck on its cached
             #     no-EDID fallback mode table without emitting a new wl_output.mode event
+            # Always schedule deferred verification on s3_resume (even if laptop slept unplugged,
+            # because USB-C/DP adapters plugged in during sleep enumerate 1-3s after PrepareForSleep(false)).
             with self._lock:
                 pinned_names = set(self._pinned_state.keys())
                 has_topo_guard = self._pre_sleep_external_only is True
             verify_names = set(released_names) | pinned_names | checked
-            if (verify_names or has_topo_guard) and not self.is_reprobing:
-                verify_delay = 1.6 if s3_resume else 0.9
+            if (verify_names or has_topo_guard or s3_resume) and not self.is_reprobing:
+                verify_delay = 2.0 if s3_resume else 0.9
 
                 def _deferred_verify():
                     if self.is_sleeping_or_idle or self._in_s3_sleep or self.is_reprobing:
                         return
                     kwin_modes, enabled_edps = self._query_kwin_outputs_snapshot()
                     no_edid_conns, stuck_dimmed = self._query_kwin_output_health()
-                    for cname in sorted(verify_names | set(kwin_modes.keys())):
+                    sysfs_conns = set()
+                    for sp in glob.glob("/sys/class/drm/card*-*/status"):
+                        if "-eDP-" in sp:
+                            continue
+                        try:
+                            with open(sp, "r") as f:
+                                if f.read().strip().lower() == "connected":
+                                    sysfs_conns.add(os.path.basename(os.path.dirname(sp)).split("-", 1)[-1])
+                        except Exception:
+                            pass
+                    for cname in sorted(verify_names | set(kwin_modes.keys()) | sysfs_conns):
                         oid_w = next(
                             (self._oid_to_width.get(o, 0) for o, n in list(self._oid_to_name.items()) if n == cname),
                             0,
@@ -1830,9 +1885,430 @@ def handle_drm_hotplug(force: bool = False):
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
 
+class _NvmlEventData(ctypes.Structure):
+    _fields_ = [
+        ("device", ctypes.c_void_p),
+        ("eventType", ctypes.c_ulonglong),
+        ("eventData", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
+def _stdin_eof_wait(timeout_s: float) -> bool:
+    """Waits up to timeout_s for stdin EOF (parent exit/stop). Returns True if stopped."""
+    try:
+        r, _, _ = select.select([0], [], [], max(0.0, timeout_s))
+        if r:
+            chunk = os.read(0, 64)
+            if not chunk:
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _stdin_is_eof_now() -> bool:
+    return _stdin_eof_wait(0.0)
+
+
+def _is_dgpu_display_connected() -> bool:
+    """Returns True if any connected DRM display connector is driven by the NVIDIA dGPU (0x10de)."""
+    for status_p in glob.glob("/sys/class/drm/card*-*/status"):
+        try:
+            with open(status_p, "r") as sf:
+                if sf.read().strip().lower() != "connected":
+                    continue
+            card_name = os.path.basename(os.path.dirname(status_p)).split("-", 1)[0]
+            vend_p = os.path.join("/sys/class/drm", card_name, "device", "vendor")
+            if os.path.isfile(vend_p):
+                with open(vend_p, "r") as vf:
+                    if vf.read().strip().lower() == "0x10de":
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def run_crossload_worker(cfg: dict) -> None:
+    """
+    Isolated child process for dynamic CPU+GPU cross-load power budgeting.
+    - Never wakes a D3cold-suspended dGPU (gates NVML attach on PCI runtime_status).
+    - Releases NVML handle on idle when no display is attached to the dGPU so RTX 5090
+      cleanly enters D3cold (0W) instead of staying awake at P8 (~5W).
+    - When dGPU is kept active (external monitor or active client), blocks in kernel
+      driver via nvmlEventTypePState (0x0004) at 0% CPU while GPU is idle (P8).
+    - Dynamically adjusts CPU MMIO RAPL PL1/PL2 under heavy GPU load with asymmetric EMA
+      (fast clamp down, smooth release) to hold CPU + GPU within total_budget_w.
+    """
+    profile = str(cfg.get("profile", "performance"))
+    total_budget_w = int(cfg.get("total_budget_w", 200))
+    min_cpu_w = int(cfg.get("min_cpu_w", 30))
+    gpu_engage_w = int(cfg.get("gpu_engage_w", 115))
+    gpu_release_w = int(cfg.get("gpu_release_w", 95))
+    step_w = max(1, int(cfg.get("step_w", 5)))
+    base_pl1 = int(cfg.get("base_pl1_w", 55))
+    base_pl2 = int(cfg.get("base_pl2_w", 65))
+
+    NVML_EVENT_PSTATE = 0x0004
+    stop_requested = False
+    in_blocking_wait = False
+
+    cur_pl1 = base_pl1
+    cur_pl2 = base_pl2
+
+    def _cleanup_and_exit(_signum=None, _frame=None):
+        nonlocal stop_requested
+        stop_requested = True
+        if in_blocking_wait:
+            if cur_pl1 != base_pl1 or cur_pl2 != base_pl2:
+                write_rapl_mmio_watts(base_pl1, base_pl2)
+            write_cross_load_state(None)
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, _cleanup_and_exit)
+    signal.signal(signal.SIGINT, _cleanup_and_exit)
+
+    def _publish_state(status: str, gpu_w: float, pstate: int) -> None:
+        write_cross_load_state({
+            "pid": os.getpid(),
+            "profile": profile,
+            "status": status,
+            "budget_w": total_budget_w,
+            "min_cpu_w": min_cpu_w,
+            "base_pl1_w": base_pl1,
+            "base_pl2_w": base_pl2,
+            "cpu_pl1_w": cur_pl1,
+            "cpu_pl2_w": cur_pl2,
+            "gpu_w": round(gpu_w, 1),
+            "pstate": pstate,
+            "ts": int(time.time()),
+        })
+
+    def _apply_limits(pl1: int, pl2: int, gpu_w: float, pstate: int) -> None:
+        nonlocal cur_pl1, cur_pl2
+        if pl1 == cur_pl1 and pl2 == cur_pl2:
+            return
+        res = write_rapl_mmio_watts(pl1, pl2)
+        if res.get("applied"):
+            cur_pl1, cur_pl2 = res["pl1_w"], res["pl2_w"]
+            is_clamping = cur_pl1 < base_pl1 or cur_pl2 < base_pl2
+            status = "clamping" if is_clamping else "armed"
+            _publish_state(status, gpu_w, pstate)
+            if is_clamping:
+                print(
+                    f"[POWER/CROSSLOAD] GPU {gpu_w:.0f}W (P{pstate}) ➔ "
+                    f"CPU PL1/PL2={cur_pl1}/{cur_pl2}W (budget {total_budget_w}W)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[POWER/CROSSLOAD] GPU {gpu_w:.0f}W (P{pstate}) ➔ "
+                    f"Restored CPU PL1/PL2={cur_pl1}/{cur_pl2}W",
+                    flush=True,
+                )
+
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError as e:
+        print(f"[POWER/CROSSLOAD] libnvidia-ml.so.1 unavailable: {e}", flush=True)
+        write_cross_load_state(None)
+        return
+
+    print(
+        f"[POWER/CROSSLOAD] Armed for {profile}: budget={total_budget_w}W, "
+        f"CPU={min_cpu_w}W..{base_pl1}/{base_pl2}W (step {step_w}W)",
+        flush=True,
+    )
+
+    last_d3cold_probe_ts = 0.0
+
+    try:
+        while not stop_requested and not _stdin_is_eof_now():
+            # Gate 1: Never wake a D3cold-suspended dGPU
+            if is_nvidia_gpu_suspended():
+                _apply_limits(base_pl1, base_pl2, 0.0, 8)
+                _publish_state("armed_d3cold", 0.0, 8)
+                if _stdin_eof_wait(2.0):
+                    break
+                continue
+
+            # Gate 2: Attach NVML while dGPU is active
+            if nvml.nvmlInit_v2() != 0:
+                _publish_state("nvml_retry", 0.0, -1)
+                if _stdin_eof_wait(5.0):
+                    break
+                continue
+
+            dev = ctypes.c_void_p()
+            eset = ctypes.c_void_p()
+            events_ready = False
+            want_d3cold_release = False
+            try:
+                if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) != 0:
+                    if _stdin_eof_wait(5.0):
+                        break
+                    continue
+
+                if nvml.nvmlEventSetCreate(ctypes.byref(eset)) == 0:
+                    if nvml.nvmlDeviceRegisterEvents(dev, ctypes.c_ulonglong(NVML_EVENT_PSTATE), eset) == 0:
+                        events_ready = True
+                    else:
+                        nvml.nvmlEventSetFree(eset)
+                        eset = ctypes.c_void_p()
+
+                pstate_c = ctypes.c_uint(8)
+                power_mw_c = ctypes.c_uint(0)
+                ev_data = _NvmlEventData()
+
+                gpu_ema = 0.0
+                active_mode = False
+                idle_streak = 0
+                release_streak = 0
+                p8_idle_since = None
+                last_published_gpu = -100.0
+                last_published_status = ""
+
+                while not stop_requested and not _stdin_is_eof_now():
+                    if is_nvidia_gpu_suspended():
+                        _apply_limits(base_pl1, base_pl2, 0.0, 8)
+                        break
+
+                    rc_p = nvml.nvmlDeviceGetPerformanceState(dev, ctypes.byref(pstate_c))
+                    rc_w = nvml.nvmlDeviceGetPowerUsage(dev, ctypes.byref(power_mw_c))
+                    if rc_p != 0 or rc_w != 0:
+                        # Driver reset / suspend transition; detach and re-check cleanly
+                        break
+
+                    pstate = int(pstate_c.value)
+                    gpu_w = power_mw_c.value / 1000.0
+
+                    if not active_mode:
+                        if pstate <= 4 or gpu_w >= gpu_engage_w:
+                            active_mode = True
+                            gpu_ema = gpu_w
+                            idle_streak = 0
+                            release_streak = 0
+                            p8_idle_since = None
+                        else:
+                            _apply_limits(base_pl1, base_pl2, gpu_w, pstate)
+                            if last_published_status != "armed" or abs(gpu_w - last_published_gpu) >= 10.0:
+                                _publish_state("armed", gpu_w, pstate)
+                                last_published_gpu = gpu_w
+                                last_published_status = "armed"
+
+                            # Release NVML handle when no display is on dGPU so RTX 5090 can enter D3cold (0W)
+                            now_m = time.monotonic()
+                            if p8_idle_since is None:
+                                p8_idle_since = now_m
+                            if (
+                                gpu_w < 20.0
+                                and not _is_dgpu_display_connected()
+                                and (now_m - p8_idle_since) >= 4.0
+                                and (now_m - last_d3cold_probe_ts) >= 60.0
+                            ):
+                                want_d3cold_release = True
+                                break
+
+                            if events_ready:
+                                in_blocking_wait = True
+                                nvml.nvmlEventSetWait_v2(eset, ctypes.byref(ev_data), ctypes.c_uint(5000))
+                                in_blocking_wait = False
+                            else:
+                                if _stdin_eof_wait(2.0):
+                                    stop_requested = True
+                            continue
+
+                    # Active GPU load mode (P0..P4 or high power draw)
+                    if gpu_ema <= 0.0:
+                        gpu_ema = gpu_w
+                    else:
+                        alpha = 0.65 if gpu_w > gpu_ema else 0.25
+                        gpu_ema = alpha * gpu_w + (1.0 - alpha) * gpu_ema
+
+                    if pstate >= 5 and gpu_w < gpu_release_w:
+                        idle_streak += 1
+                    else:
+                        idle_streak = 0
+
+                    if idle_streak >= 3:
+                        active_mode = False
+                        release_streak = 0
+                        p8_idle_since = time.monotonic()
+                        _apply_limits(base_pl1, base_pl2, gpu_w, pstate)
+                        _publish_state("armed", gpu_w, pstate)
+                        last_published_gpu = gpu_w
+                        last_published_status = "armed"
+                        continue
+
+                    # Compute target CPU PL1/PL2 from remaining thermal budget
+                    is_currently_clamped = cur_pl1 < base_pl1 or cur_pl2 < base_pl2
+                    if not is_currently_clamped and gpu_ema < gpu_engage_w:
+                        t_pl1, t_pl2 = base_pl1, base_pl2
+                    else:
+                        headroom = total_budget_w - gpu_ema
+                        q = int(headroom // step_w) * step_w
+                        if q < base_pl1:
+                            t_pl1 = max(min_cpu_w, q)
+                            t_pl2 = t_pl1  # Lock short-term burst equal to PL1 under heavy GPU load
+                        elif q < base_pl2:
+                            t_pl1 = base_pl1
+                            t_pl2 = max(base_pl1, q)
+                        else:
+                            t_pl1 = base_pl1
+                            t_pl2 = base_pl2
+
+                    if t_pl1 < cur_pl1 or t_pl2 < cur_pl2:
+                        # Clamp down immediately to prevent thermal spikes
+                        release_streak = 0
+                        _apply_limits(t_pl1, t_pl2, gpu_w, pstate)
+                        last_published_gpu = gpu_w
+                        last_published_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
+                    elif t_pl1 > cur_pl1 or t_pl2 > cur_pl2:
+                        # Release back up only after 3 consecutive seconds of lower GPU load
+                        release_streak += 1
+                        if release_streak >= 3:
+                            release_streak = 0
+                            _apply_limits(t_pl1, t_pl2, gpu_w, pstate)
+                            last_published_gpu = gpu_w
+                            last_published_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
+                    else:
+                        release_streak = 0
+                        cur_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
+                        if cur_status != last_published_status or (cur_status == "clamping" and abs(gpu_w - last_published_gpu) >= 5.0):
+                            _publish_state(cur_status, gpu_w, pstate)
+                            last_published_gpu = gpu_w
+                            last_published_status = cur_status
+
+                    if _stdin_eof_wait(1.0):
+                        stop_requested = True
+                        break
+            finally:
+                if events_ready and eset.value:
+                    try:
+                        nvml.nvmlEventSetFree(eset)
+                    except Exception:
+                        pass
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
+
+            # Allow NVIDIA runtime PM autosuspend (~5-12s) to drop dGPU into D3cold
+            if want_d3cold_release and not stop_requested:
+                last_d3cold_probe_ts = time.monotonic()
+                for _ in range(8):
+                    if _stdin_eof_wait(2.0):
+                        stop_requested = True
+                        break
+                    if is_nvidia_gpu_suspended():
+                        _publish_state("armed_d3cold", 0.0, 8)
+                        break
+    finally:
+        if cur_pl1 != base_pl1 or cur_pl2 != base_pl2:
+            write_rapl_mmio_watts(base_pl1, base_pl2)
+        write_cross_load_state(None)
+
+
+class CrossLoadGovernor:
+    """Supervises the isolated --crossload-worker process for active cross-load profiles."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._active_cfg = None
+        self._suspended = False
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._active_cfg = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+        write_cross_load_state(None)
+
+    def sync(self, profile_id=None, cfg=None, force_restart=False) -> None:
+        if self._suspended:
+            self.stop()
+            return
+
+        cl_cfg = get_cross_load_profile_config(profile_id=profile_id, cfg=cfg)
+        if not cl_cfg:
+            self.stop()
+            return
+
+        with self._lock:
+            if (
+                not force_restart
+                and self._proc is not None
+                and self._proc.poll() is None
+                and self._active_cfg == cl_cfg
+            ):
+                return
+
+        self.stop()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.realpath(__file__), "--crossload-worker", json.dumps(cl_cfg)],
+                stdin=subprocess.PIPE,
+                close_fds=True,
+            )
+            with self._lock:
+                self._proc = proc
+                self._active_cfg = cl_cfg
+        except Exception as e:
+            print(f"[POWER/CROSSLOAD] Failed to start worker: {e}", flush=True)
+
+    def on_prepare_for_sleep(self, sleeping: bool) -> None:
+        if sleeping:
+            self._suspended = True
+            self.stop()
+        else:
+            self._suspended = False
+            apply_rapl_mmio(source="S3_RESUME")
+
+
+_cross_load_gov = CrossLoadGovernor()
+_last_ac_online_state = None
+_tcc_warned_reason = None
+
+
 def apply_rapl_mmio(profile_id=None, source="PROFILE"):
-    """Synchronizes MMIO RAPL PL1/PL2 limits for the active profile and AC state."""
-    res = sync_rapl_mmio(profile_id=profile_id)
+    """Synchronizes MMIO RAPL PL1/PL2, Intel TCC thermal ceiling, and Cross-Load Governor."""
+    global _last_ac_online_state, _tcc_warned_reason
+
+    ac_now = is_ac_online()
+    # On noisy battery power_supply uevents where AC online state didn't change and the
+    # cross-load governor is already managing live PL1/PL2, avoid clobbering active clamps.
+    if source == "UEVENT" and _last_ac_online_state == ac_now and _cross_load_gov.is_running():
+        return
+    _last_ac_online_state = ac_now
+
+    cfg, _ = load_config()
+    force_restart = source in ("PROFILE", "IPC", "INIT", "S3_RESUME")
+    if force_restart:
+        _cross_load_gov.stop()
+
+    res = sync_rapl_mmio(profile_id=profile_id, cfg=cfg)
     if res.get("changed"):
         pwr_state = "AC" if res.get("ac_online") else "Battery"
         print(
@@ -1846,6 +2322,32 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
             "(install tmpfiles.d/lenovo_rapl_mmio.conf).",
             flush=True,
         )
+
+    tcc_res = sync_tcc_offset(profile_id=profile_id, cfg=cfg)
+    if tcc_res.get("changed"):
+        _tcc_warned_reason = None
+        print(
+            f"[POWER/{source}] {tcc_res.get('profile')} ➔ "
+            f"Intel TCC ceiling={tcc_res.get('tjmax_c')}°C (offset {tcc_res.get('offset_c')}°C)",
+            flush=True,
+        )
+    elif not tcc_res.get("applied"):
+        reason = tcc_res.get("reason")
+        if reason in ("permission_denied", "bios_locked") and reason != _tcc_warned_reason:
+            _tcc_warned_reason = reason
+            if reason == "permission_denied":
+                print(
+                    "[POWER] Notice: tcc_offset_degree_celsius not writable "
+                    "(update /etc/tmpfiles.d/lenovo_rapl_mmio.conf).",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[POWER] Notice: Intel TCC offset is locked by BIOS; running MMIO RAPL + Cross-Load only.",
+                    flush=True,
+                )
+
+    _cross_load_gov.sync(profile_id=profile_id or res.get("profile"), cfg=cfg, force_restart=force_restart)
 
 
 def get_copilot_config():
@@ -3097,7 +3599,9 @@ def main():
                     else:
                         for iface, member, arg0 in sigs:
                             if iface == "org.freedesktop.login1.Manager" and member == "PrepareForSleep":
-                                _idle_guard.on_prepare_for_sleep(bool(arg0))
+                                sleeping = bool(arg0)
+                                _cross_load_gov.on_prepare_for_sleep(sleeping)
+                                _idle_guard.on_prepare_for_sleep(sleeping)
 
                 # Handle ~/.config/powerdevilrc live edits (GUI Power Management changes)
                 elif cfg_inotify_fd is not None and fd == cfg_inotify_fd:
@@ -3285,6 +3789,7 @@ def main():
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        _cross_load_gov.stop()
         _idle_guard.close()
         _dbus_listener.close()
         _sys_dbus_listener.close()
@@ -3305,4 +3810,11 @@ def main():
                 pass
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--crossload-worker":
+        try:
+            run_crossload_worker(json.loads(sys.argv[2]))
+        except Exception as _e:
+            print(f"[POWER/CROSSLOAD] Worker error: {_e}", flush=True)
+            write_cross_load_state(None)
+        sys.exit(0)
     main()

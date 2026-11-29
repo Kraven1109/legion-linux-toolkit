@@ -354,16 +354,27 @@ fix_display() {
                 for sp in /sys/class/drm/card*-"${fout}"/status; do
                     [[ -w "$sp" ]] || continue
                     [[ "$(cat "$sp" 2>/dev/null)" == "connected" ]] || continue
-                    local conn_dir edid_len=0 sysfs_max_w=0 reason=""
+                    local conn_dir edid_len=0 sysfs_max_w=0 bridge_stub="" reason=""
                     conn_dir="$(dirname "$sp")"
                     if [[ -f "${conn_dir}/edid" ]]; then
                         edid_len=$(wc -c < "${conn_dir}/edid" 2>/dev/null || echo 0)
+                        if (( edid_len >= 128 )) && command -v python3 >/dev/null 2>&1; then
+                            bridge_stub=$(python3 -c '
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
+from legion_core import is_bridge_fallback_edid
+with open(sys.argv[2], "rb") as f:
+    print(is_bridge_fallback_edid(f.read()) or "")
+' "$0" "${conn_dir}/edid" 2>/dev/null || true)
+                        fi
                     fi
                     if [[ -f "${conn_dir}/modes" ]]; then
                         sysfs_max_w=$(awk -F'x' '/^[0-9]+x[0-9]+$/ { if ($1+0 > m) m=$1+0 } END { print m+0 }' "${conn_dir}/modes" 2>/dev/null || echo 0)
                     fi
                     if (( edid_len == 0 )); then
                         reason="missing EDID (0B)"
+                    elif [[ -n "$bridge_stub" ]]; then
+                        reason="converter bridge placeholder EDID (${bridge_stub})"
                     elif (( edid_len >= 128 && kwin_max_w > 0 && kwin_max_w < sysfs_max_w )); then
                         reason="KWin mode table stale (${kwin_max_w}px < sysfs ${sysfs_max_w}px)"
                     elif (( edid_len >= 128 && kwin_missing_edid == 1 )); then
@@ -372,7 +383,7 @@ fix_display() {
                     if [[ -n "$reason" ]]; then
                         echo "  • Detected EDID/mode fallback on ${fout} (${reason}) — forcing kernel EDID reprobe..."
                         echo "off" > "$sp" 2>/dev/null || true
-                        sleep 0.6
+                        sleep 0.8
                         echo "detect" > "$sp" 2>/dev/null || true
                         sleep 1.5
                         KSCREEN_JSON_CACHE=""

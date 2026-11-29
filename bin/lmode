@@ -23,7 +23,13 @@ get_hw_telemetry() {
         python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
-from legion_core import get_cooling_fans, get_rapl_mmio_limits, is_ac_online
+from legion_core import (
+    get_cooling_fans,
+    get_cross_load_state,
+    get_rapl_mmio_limits,
+    get_tcc_offset,
+    is_ac_online,
+)
 f = get_cooling_fans()
 c_rpm = f["cpu_fan"]["rpm"]
 g_rpm = f["gpu_fan"]["rpm"]
@@ -31,12 +37,27 @@ a_rpm = f["aux_fan"]["rpm"]
 fans_str = f"fan1: {c_rpm} RPM | fan2: {g_rpm} RPM | fan4: {a_rpm} RPM"
 info = get_rapl_mmio_limits()
 pl1, pl2 = info.get("pl1_w"), info.get("pl2_w")
-rapl_str = ""
+parts = []
 if info.get("available") and pl1 is not None and pl2 is not None:
     pwr = "AC" if is_ac_online() else "Battery"
-    rapl_str = f"MMIO PL1: {pl1:.0f}W | PL2: {pl2:.0f}W ({pwr})"
+    parts.append(f"MMIO PL1: {pl1:.0f}W | PL2: {pl2:.0f}W ({pwr})")
+cl = get_cross_load_state()
+if cl:
+    b = cl.get("budget_w", 200)
+    st = cl.get("status", "armed")
+    gw = cl.get("gpu_w", 0)
+    if st == "clamping":
+        parts.append(f"Cross-Load ≤{b}W [Active: GPU {gw:.0f}W]")
+    elif st == "armed_d3cold":
+        parts.append(f"Cross-Load ≤{b}W [Armed/D3cold]")
+    else:
+        parts.append(f"Cross-Load ≤{b}W [Armed]")
+tcc = get_tcc_offset()
+tcc_max = tcc.get("tjmax_c")
+if tcc.get("available") and tcc_max is not None:
+    parts.append(f"TCC: {tcc_max}°C")
 print(fans_str)
-print(rapl_str)
+print(" • ".join(parts))
 ' "$SCRIPT_DIR" && return
     fi
     if command -v sensors >/dev/null 2>&1; then
@@ -180,13 +201,30 @@ set_mode() {
         rapl_msg=$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
-from legion_core import sync_rapl_mmio
-res = sync_rapl_mmio(profile_id=sys.argv[2])
+from legion_core import (
+    get_cross_load_profile_config,
+    send_daemon_ipc,
+    sync_rapl_mmio,
+    sync_tcc_offset,
+)
+target = sys.argv[2]
+res = sync_rapl_mmio(profile_id=target)
+tcc = sync_tcc_offset(profile_id=target)
+cl_cfg = get_cross_load_profile_config(profile_id=target)
+send_daemon_ipc("sync_rapl")
+notes = []
 if res.get("applied"):
     pwr = "AC" if res.get("ac_online") else "Battery"
-    pl1 = res.get("pl1_w")
-    pl2 = res.get("pl2_w")
-    print(f" (MMIO PL1: {pl1}W / PL2: {pl2}W [{pwr}])")
+    pl1_v, pl2_v = res.get("pl1_w"), res.get("pl2_w")
+    notes.append(f"MMIO PL1: {pl1_v}W / PL2: {pl2_v}W [{pwr}]")
+if cl_cfg:
+    b_w, min_w = cl_cfg["total_budget_w"], cl_cfg["min_cpu_w"]
+    notes.append(f"Cross-Load ≤{b_w}W (min {min_w}W)")
+tcc_max = tcc.get("tjmax_c")
+if tcc.get("applied") and tcc_max is not None:
+    notes.append(f"TCC: {tcc_max}°C")
+if notes:
+    print(" (" + " • ".join(notes) + ")")
 ' "$SCRIPT_DIR" "$target" || true)
     fi
 

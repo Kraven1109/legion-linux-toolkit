@@ -72,5 +72,36 @@
     },
     // Maximum limits enforced while running on battery (ADP* offline)
     "battery": { "pl1_w": 30, "pl2_w": 30 }
+  },
+
+  // Dynamic CPU+GPU Cross-Load Power Budget (AC power only)
+  // In performance mode, keeps CPU at full base PL1/PL2 while GPU is idle/light,
+  // and dynamically lowers CPU PL1/PL2 under heavy GPU load so CPU + GPU stays
+  // within total_budget_w. Omit a profile (e.g. max-power / Extreme) to run
+  // uncapped on a dedicated cooling pad.
+  "cross_load": {
+    "enabled": true,
+    "profiles": {
+      "performance": {
+        "total_budget_w": 200,
+        "min_cpu_w": 30,
+        "gpu_engage_w": 115,
+        "gpu_release_w": 95,
+        "step_w": 5
+      }
+    }
+  },
+
+  // Hardware Intel TCC Activation Offset (TjMax = 105 - offset_c)
+  // Silicon-level thermal ceiling: 20 = 85C, 15 = 90C, 2 = 103C (stock uncapped).
+  // Automatically skipped if BIOS locks writes to tcc_offset_degree_celsius.
+  "tcc_offset": {
+    "enabled": true,
+    "profiles": {
+      "low-power":   20,
+      "balanced":    20,
+      "performance": 20,
+      "max-power":   2
+    }
   }
 }

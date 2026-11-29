@@ -54,9 +54,36 @@ from legion_core import (
     get_platform_profile,
     get_daemon_status,
     get_rapl_mmio_limits,
+    get_cross_load_state,
+    get_tcc_offset,
     is_ac_online,
+    send_daemon_ipc,
     sync_rapl_mmio,
+    sync_tcc_offset,
 )
+
+
+def get_system_uptime_sec() -> Optional[float]:
+    """Reads kernel wall-clock uptime in seconds from /proc/uptime (0 subprocesses)."""
+    try:
+        with open("/proc/uptime", "r") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return None
+
+
+def format_uptime_compact(seconds: Optional[float]) -> str:
+    """Formats uptime compactly: '42m', '5h 12m', or '1d 4h'."""
+    if seconds is None or seconds < 0:
+        return ""
+    total_mins = int(seconds // 60)
+    days, rem = divmod(total_mins, 1440)
+    hours, mins = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins:02d}m"
+    return f"{mins}m"
 
 
 # --- Terminal Color & Styling Utilities ---
@@ -549,6 +576,8 @@ class TelemetryCollector:
     def get_cpu_info(self, sample_interval: float = 0.05) -> Dict[str, Any]:
         """Reads CPU model, cores, frequencies, load, coretemp, and live RAPL power."""
         mmio = get_rapl_mmio_limits()
+        tcc = get_tcc_offset()
+        cl_state = get_cross_load_state()
         res = {
             "model": self._cpu_model,
             "logical_cores": self._logical_cores,
@@ -559,6 +588,9 @@ class TelemetryCollector:
             "package_power_w": None,
             "power_limit_pl1_w": mmio.get("pl1_w"),
             "power_limit_pl2_w": mmio.get("pl2_w"),
+            "tcc_offset_c": tcc.get("offset_c"),
+            "tcc_tjmax_c": tcc.get("tjmax_c"),
+            "cross_load": cl_state,
         }
 
         # CPU Frequencies
@@ -761,8 +793,10 @@ class TelemetryCollector:
         if igpu_info.get("utilization_pct") is not None:
             self.history["igpu_util"].append(float(igpu_info["utilization_pct"]))
 
+        up_sec = get_system_uptime_sec()
         return {
             "timestamp": time.time(),
+            "uptime_sec": round(up_sec, 1) if up_sec is not None else None,
             "system_model": get_system_model(),
             "platform_profile": get_platform_profile(),
             "daemon": get_daemon_status(),
@@ -880,6 +914,19 @@ class DashboardRenderer:
         else:
             hdr_left = f" {c('LEGION ' + sys_model.split()[0].upper(), Ansi.BOLD, Ansi.BRIGHT_CYAN)}"
         hdr_right = f"{prof_badge}  {c('·', Ansi.DIM)}  {daemon_badge} "
+        up_str = format_uptime_compact(data.get("uptime_sec"))
+        if up_str:
+            up_full = f" {c('· up ' + up_str, Ansi.DIM)}"
+            up_tight = f" {c('· ↑' + up_str.replace(' ', ''), Ansi.DIM)}"
+            hdr_right_compact = f"{prof_badge} {c('·', Ansi.DIM)} {daemon_badge} "
+            if visible_width(hdr_left) + visible_width(up_full) + visible_width(hdr_right) + 2 <= total_w:
+                hdr_left = f"{hdr_left}{up_full}"
+            elif visible_width(hdr_left) + visible_width(up_full) + visible_width(hdr_right_compact) + 1 <= total_w:
+                hdr_left = f"{hdr_left}{up_full}"
+                hdr_right = hdr_right_compact
+            elif visible_width(hdr_left) + visible_width(up_tight) + visible_width(hdr_right_compact) + 1 <= total_w:
+                hdr_left = f"{hdr_left}{up_tight}"
+                hdr_right = hdr_right_compact
         hdr_pad = max(1, total_w - visible_width(hdr_left) - visible_width(hdr_right))
         header_line = f"{hdr_left}{' ' * hdr_pad}{hdr_right}"
 
@@ -1117,8 +1164,23 @@ class DashboardRenderer:
         ac_on = bat.get("ac_online", True)
         pwr_src = "AC" if ac_on else "Bat"
         pl_pair = f"{pl1_w:.0f}/{pl2_w:.0f}W" if (pl1_w and pl2_w) else "N/A"
-        pl_bar = make_bar((pl1_w / 90.0 * 100.0) if pl1_w else 50.0, width=spark_w, color_override=Ansi.BRIGHT_CYAN)
-        lim_det = f"MMIO PL1/PL2 ({pwr_src} Mode)" if right_w >= 22 else f"PL1/PL2 ({pwr_src})"
+        cl_info = cpu.get("cross_load") or {}
+        cl_status = cl_info.get("status")
+        cl_budget = cl_info.get("budget_w")
+        tcc_max = cpu.get("tcc_tjmax_c")
+        is_clamping = cl_status == "clamping"
+        pl_col = Ansi.BRIGHT_YELLOW if is_clamping else Ansi.BRIGHT_CYAN
+        pl_bar = make_bar((pl1_w / 90.0 * 100.0) if pl1_w else 50.0, width=spark_w, color_override=pl_col)
+        if cl_budget:
+            tcc_tag = f" · {tcc_max}°C" if tcc_max is not None else ""
+            if is_clamping:
+                lim_det = f"CL ≤{cl_budget}W [Active]{tcc_tag}" if right_w >= 22 else f"CL ≤{cl_budget}W*"
+            else:
+                lim_det = f"CL ≤{cl_budget}W ({pwr_src}){tcc_tag}" if right_w >= 22 else f"CL ≤{cl_budget}W"
+        elif tcc_max is not None and right_w >= 22:
+            lim_det = f"MMIO ({pwr_src}) · TCC {tcc_max}°C"
+        else:
+            lim_det = f"MMIO PL1/PL2 ({pwr_src} Mode)" if right_w >= 22 else f"PL1/PL2 ({pwr_src})"
 
         b_cap_num = float(bat.get("capacity_percent") or 0.0)
         b_cap_str = f"{int(b_cap_num)}%" if bat.get("capacity_percent") is not None else "N/A"
@@ -1141,7 +1203,7 @@ class DashboardRenderer:
             metric_row("CPU", c_p_str, c_p_col, c_p_bar, c_p_det),
             metric_row("dGPU", g_p_str, g_p_col, g_p_bar, g_p_det),
             metric_row("iGPU", ig_p_str, ig_p_col, ig_p_bar, ig_p_det),
-            metric_row("LIM", pl_pair, Ansi.BRIGHT_CYAN, pl_bar, lim_det),
+            metric_row("LIM", pl_pair, pl_col, pl_bar, lim_det),
             metric_row("BAT", b_cap_str, b_col, b_bar, b_det),
         ]
         card_power = DashboardRenderer._build_card("POWER & BATTERY", power_rows, card_w)
@@ -1714,6 +1776,8 @@ def _dispatch_tui_action(key: bytes) -> Tuple[str, bool]:
                 with open(PLATFORM_PROFILE_NODE, "w") as f:
                     f.write(target)
                 rapl_res = sync_rapl_mmio(profile_id=target)
+                sync_tcc_offset(profile_id=target)
+                send_daemon_ipc("sync_rapl")
                 p_title = PLATFORM_PROFILES.get(target, {}).get("title", target)
                 if rapl_res.get("applied"):
                     return f"{p_title} ({rapl_res['pl1_w']}/{rapl_res['pl2_w']}W)", False
