@@ -49,7 +49,6 @@ from legion_core import (
     ensure_gui_environment,
     get_cross_load_profile_config,
     is_ac_online,
-    is_bridge_fallback_edid,
     is_nvidia_gpu_suspended,
     load_config,
     sync_rapl_mmio,
@@ -594,7 +593,6 @@ class WaylandIdleDpmsGuard:
         self._pinned_connectors = set()    # {/sys/class/drm/.../status}
         self._pinned_state = {}            # {connector_name: (pre_sleep_wl_width, had_edid_bool)}
         self._reprobing_connectors = set() # {connector_name} currently undergoing off->detect
-        self._bridge_reprobe_ts = {}       # {connector_name: monotonic_ts} cooldown for bridge stub EDIDs
         self._wake_guard_until = 0.0       # short safety ceiling for _reprobing_connectors
         self._in_s3_sleep = False
         self._last_s3_resume_ts = 0.0
@@ -836,11 +834,11 @@ class WaylandIdleDpmsGuard:
                 if "-eDP-" in p:
                     continue
                 cname = os.path.basename(os.path.dirname(p)).split("-", 1)[-1]
-                sp, edid_len, _, bridge_stub = self._read_sysfs_connector_health(cname)
+                sp, edid_len, _ = self._read_sysfs_connector_health(cname)
                 if sp:
                     # Record true wl_output active width (0 if unknown — never guessed from max_mode)
-                    # and whether the connector actually exposed a real (non-bridge-stub) EDID before sleep.
-                    state[cname] = (wl_widths.get(cname, 0), edid_len >= 128 and not bridge_stub)
+                    # and whether the connector actually exposed an EDID before sleep.
+                    state[cname] = (wl_widths.get(cname, 0), edid_len >= 128)
             with self._lock:
                 self._pinned_state = state
 
@@ -854,8 +852,7 @@ class WaylandIdleDpmsGuard:
     def _read_sysfs_connector_health(name: str):
         """
         Reads kernel DRM sysfs directly for an external connector (0 subprocesses).
-        Returns (status_path, edid_bytes, max_mode_width_px, bridge_stub_title)
-        or (None, -1, -1, None) if not connected/writable.
+        Returns (status_path, edid_bytes, max_mode_width_px) or (None, -1, -1) if not connected/writable.
         """
         for sp in sorted(glob.glob(f"/sys/class/drm/card*-{name}/status")):
             if not os.access(sp, os.W_OK):
@@ -868,15 +865,11 @@ class WaylandIdleDpmsGuard:
                 continue
             conn_dir = os.path.dirname(sp)
             edid_len = -1
-            bridge_stub = None
             edid_p = os.path.join(conn_dir, "edid")
             if os.path.isfile(edid_p):
                 try:
                     with open(edid_p, "rb") as f:
-                        raw_edid = f.read()
-                    edid_len = len(raw_edid)
-                    if edid_len >= 128:
-                        bridge_stub = is_bridge_fallback_edid(raw_edid)
+                        edid_len = len(f.read())
                 except Exception:
                     pass
             max_w = 0
@@ -891,17 +884,10 @@ class WaylandIdleDpmsGuard:
                                 max_w = max(max_w, int(m.group(1)))
                 except Exception:
                     pass
-            return sp, edid_len, max_w, bridge_stub
-        return None, -1, -1, None
+            return sp, edid_len, max_w
+        return None, -1, -1
 
-    def _trigger_edid_reprobe(
-        self,
-        name: str,
-        status_path: str,
-        reason: str,
-        pre_delay: float = 0.0,
-        off_duration: float = 0.6,
-    ):
+    def _trigger_edid_reprobe(self, name: str, status_path: str, reason: str):
         with self._lock:
             if name in self._reprobing_connectors:
                 return
@@ -920,12 +906,10 @@ class WaylandIdleDpmsGuard:
         def _do_reprobe():
             try:
                 print(f"[DISPLAY/IDLE] {name} woke in fallback state ({reason}) ➔ forcing EDID reprobe", flush=True)
-                if pre_delay > 0.0:
-                    time.sleep(pre_delay)
                 with open(status_path, "w") as f:
                     f.write("off")
-                # 0.6-0.8s ensures KWin tears down stale/bridge UUIDs and DP-to-HDMI bridges re-read downstream DDC
-                time.sleep(off_duration)
+                # 0.6s ensures KWin tears down any stale no-EDID output UUID before re-detecting the real EDID
+                time.sleep(0.6)
                 with open(status_path, "w") as f:
                     f.write("detect")
             except Exception as e:
@@ -984,25 +968,19 @@ class WaylandIdleDpmsGuard:
           2. KWin mode table is stale vs kernel EDID: edid_len >= 128 and 0 < kwin_max_w < sysfs_max_w.
           3. Active output width actually dropped below recorded pre-sleep active width: 0 < wl_width < prev_w.
           4. KWin kept a phantom no-EDID output UUID despite valid kernel EDID (>= 128B), breaking DDC/CI matching.
-          5. DP/USB-C-to-HDMI bridge chip served a synthetic placeholder EDID (e.g. 'ITE DP2HDMI 1760'),
-             rate-limited by a 30s per-connector cooldown so unplugged/powered-off monitors never loop.
         """
         if self.is_sleeping_or_idle:
             return
         if not name or name.startswith("eDP"):
             return
-        now = time.monotonic()
         with self._lock:
             if name in self._reprobing_connectors:
                 return
             pinned = self._pinned_state.get(name)
-            last_bridge_ts = self._bridge_reprobe_ts.get(name, 0.0)
 
         prev_w, prev_had_edid = pinned if pinned is not None else (0, True)
 
-        health = self._read_sysfs_connector_health(name)
-        status_path, edid_len, max_mode_w = health[0], health[1], health[2]
-        bridge_stub = health[3] if len(health) > 3 else None
+        status_path, edid_len, max_mode_w = self._read_sysfs_connector_health(name)
         if not status_path:
             return
 
@@ -1010,9 +988,8 @@ class WaylandIdleDpmsGuard:
         kwin_stale = (edid_len >= 128) and (0 < kwin_max_w < max_mode_w)
         res_dropped = (prev_w > 0) and (0 < wl_width < prev_w)
         kwin_phantom_uuid = (edid_len >= 128) and kwin_no_edid
-        bridge_fallback = bool(bridge_stub) and (now - last_bridge_ts >= 30.0)
 
-        if edid_lost or kwin_stale or res_dropped or kwin_phantom_uuid or bridge_fallback:
+        if edid_lost or kwin_stale or res_dropped or kwin_phantom_uuid:
             reasons = []
             if edid_lost:
                 reasons.append(f"edid=0B, sysfs_max={max_mode_w}px")
@@ -1022,17 +999,7 @@ class WaylandIdleDpmsGuard:
                 reasons.append(f"active={wl_width}px < pre_sleep={prev_w}px")
             if kwin_phantom_uuid:
                 reasons.append(f"kwin_uuid_missing_edid (sysfs_edid={edid_len}B)")
-            if bridge_fallback:
-                reasons.append(f"bridge_stub_edid='{bridge_stub}'")
-                with self._lock:
-                    self._bridge_reprobe_ts[name] = now
-            self._trigger_edid_reprobe(
-                name,
-                status_path,
-                "; ".join(reasons),
-                pre_delay=0.8 if bridge_fallback else 0.0,
-                off_duration=0.8 if bridge_fallback else 0.6,
-            )
+            self._trigger_edid_reprobe(name, status_path, "; ".join(reasons))
             return
 
         # Only clear _pinned_state once deferred wake verification confirms KWin + sysfs agree

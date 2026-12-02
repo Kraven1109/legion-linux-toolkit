@@ -404,10 +404,25 @@ class ProcessTelemetry:
             return "kwin_wayland"
         return comm
 
+    @staticmethod
+    def _read_pid_pss_mib(pid: int) -> Optional[float]:
+        """Reads proportional set size (PSS) in MiB from /proc/<pid>/smaps_rollup."""
+        try:
+            with open(f"/proc/{pid}/smaps_rollup", "r") as sf:
+                for line in sf:
+                    if line.startswith("Pss:"):
+                        return int(line.split()[1]) / 1024.0
+        except Exception:
+            return None
+        return None
+
     def sample(self, gpu_procs: Optional[Dict[str, int]] = None, ttl: float = 0.0) -> List[Dict[str, Any]]:
         """
         Scans /proc once (respecting TTL cache) and returns grouped process entries:
         [{name, pid, cpu_pct, ram_mib, vram_mib, procs}].
+        Pass 1 uses /proc/<pid>/stat for fast CPU & RSS discovery across all processes;
+        Pass 2 refines top candidate groups with /proc/<pid>/smaps_rollup (PSS) so
+        multi-process apps (Chromium/Edge/Electron) do not double-count shared pages.
         """
         now = time.monotonic()
         if ttl > 0.0 and self._cached_raw and (now - self._last_scan_time) < ttl:
@@ -479,12 +494,14 @@ class ProcessTelemetry:
                                 "vram_mib": vram_mib,
                                 "procs": 1,
                                 "_top_weight": weight,
+                                "_pid_rss": [(pid, ram_mib)],
                             }
                         else:
                             grp["cpu_pct"] += cpu_pct
                             grp["ram_mib"] += ram_mib
                             grp["vram_mib"] += vram_mib
                             grp["procs"] += 1
+                            grp["_pid_rss"].append((pid, ram_mib))
                             if weight > grp["_top_weight"]:
                                 grp["_top_weight"] = weight
                                 grp["pid"] = pid
@@ -492,6 +509,26 @@ class ProcessTelemetry:
                         continue
         except Exception:
             pass
+
+        # Pass 2: Replace summed RSS with true physical PSS (smaps_rollup) on candidate groups
+        # that can appear in any Top-5 sort view (RAM / CPU / VRAM). Falls back to RSS per-PID
+        # when smaps_rollup is unreadable (e.g. root-owned system daemons).
+        all_grps = list(groups.values())
+        cand_names = set()
+        for g in sorted(all_grps, key=lambda x: x["ram_mib"], reverse=True)[:12]:
+            cand_names.add(g["name"])
+        for g in sorted(all_grps, key=lambda x: x["cpu_pct"], reverse=True)[:5]:
+            cand_names.add(g["name"])
+        for g in sorted(all_grps, key=lambda x: x["vram_mib"], reverse=True)[:5]:
+            cand_names.add(g["name"])
+
+        for cname in cand_names:
+            grp = groups[cname]
+            pss_total = 0.0
+            for pid, fallback_rss in grp["_pid_rss"]:
+                pss = self._read_pid_pss_mib(pid)
+                pss_total += pss if pss is not None else fallback_rss
+            grp["ram_mib"] = pss_total
 
         self._prev_ticks = new_ticks
         self._prev_time = now

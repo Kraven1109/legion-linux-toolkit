@@ -376,30 +376,6 @@ def parse_edid(data: bytes) -> Optional[Dict[str, str]]:
         return None
 
 
-_BRIDGE_FALLBACK_EDID_RE = re.compile(
-    r"(?i)(?:^|[^a-z0-9])(dp2hdmi|hdmi2dp|dp[-_ ]?to[-_ ]?hdmi|usb2hdmi|mcdp2\d{3}|ps176|it656\d)(?:$|[^a-z0-9])"
-)
-
-
-def is_bridge_fallback_edid(data: bytes) -> Optional[str]:
-    """
-    Detects synthetic placeholder EDIDs served by DP/USB-C-to-HDMI protocol converter chips
-    (e.g. ITE 'DP2HDMI 1760', Parade PS176, MegaChips MCDP2xxx) when the bridge fails to read
-    the downstream monitor's real EDID during resume or hotplug.
-    Returns the matched bridge title (e.g. 'ITE DP2HDMI 1760') or None for real monitors/projectors.
-    """
-    if not data or len(data) < 128:
-        return None
-    parsed = parse_edid(data)
-    if not parsed:
-        return None
-    model = parsed.get("model", "")
-    title = parsed.get("display_title", "")
-    if _BRIDGE_FALLBACK_EDID_RE.search(model) or _BRIDGE_FALLBACK_EDID_RE.search(title):
-        return title or model
-    return None
-
-
 _EDID_CACHE: Dict[str, Dict[str, str]] = {}
 _DISPLAY_INFO_CACHE: Optional[Tuple[float, Dict[str, Any]]] = None
 
