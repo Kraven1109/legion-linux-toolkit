@@ -180,45 +180,10 @@ set_rate() {
     local out
     out=$(get_target_output)
 
-    if [[ ! "$out" =~ ^eDP ]]; then
-        if [[ "$target" == "240" ]]; then
-            cycle_output_rate "$out" "high"
-        else
-            cycle_output_rate "$out" "low"
-        fi
-        return
-    fi
-
-    local edp="$out"
-    local mode_id=""
-
-    if command -v jq >/dev/null 2>&1; then
-        local kjson
-        kjson=$(get_kscreen_json)
-        if [[ "$target" == "240" ]]; then
-            mode_id=$(jq -r --arg out "$edp" '
-                .outputs[] | select(.name == $out) | .modes[] | select((.refreshRate >= 239) and (.refreshRate <= 241) and .size.width == 2560) | .id
-            ' <<< "$kjson" 2>/dev/null | head -n 1 || true)
-        elif [[ "$target" == "60" ]]; then
-            mode_id=$(jq -r --arg out "$edp" '
-                .outputs[] | select(.name == $out) | .modes[] | select((.refreshRate >= 59) and (.refreshRate <= 61) and .size.width == 2560) | .id
-            ' <<< "$kjson" 2>/dev/null | head -n 1 || true)
-        fi
-    fi
-
-    # Fallback to standard known mode IDs if unparsed
-    if [[ -z "$mode_id" || "$mode_id" == "null" ]]; then
-        mode_id=$([[ "$target" == "240" ]] && echo "1" || echo "2")
-    fi
-
     if [[ "$target" == "240" ]]; then
-        kscreen-doctor "output.${edp}.mode.${mode_id}" >/dev/null 2>&1
-        send_osd "240" "$edp"
-        echo -e "Switched to: \033[1;32m240 Hz\033[0m (${edp})"
+        cycle_output_rate "$out" "high"
     elif [[ "$target" == "60" ]]; then
-        kscreen-doctor "output.${edp}.mode.${mode_id}" >/dev/null 2>&1
-        send_osd "60" "$edp"
-        echo -e "Switched to: \033[1;33m60 Hz\033[0m (${edp})"
+        cycle_output_rate "$out" "low"
     else
         echo "[ERROR] Invalid rate: $target. Use 240 or 60." >&2
         exit 1
@@ -228,17 +193,7 @@ set_rate() {
 toggle_rate() {
     local out
     out=$(get_target_output)
-    if [[ ! "$out" =~ ^eDP ]]; then
-        cycle_output_rate "$out" "cycle"
-        return
-    fi
-    local current
-    current=$(get_current_rate "$out")
-    if [[ "$current" =~ 240 ]]; then
-        set_rate "60"
-    else
-        set_rate "240"
-    fi
+    cycle_output_rate "$out" "cycle"
 }
 
 show_status() {
@@ -246,21 +201,31 @@ show_status() {
     edp=$(get_internal_output)
     local current
     current=$(get_current_rate "$edp")
+    local res_str="2560x1600"
+    if command -v jq >/dev/null 2>&1; then
+        local kjson cur_res
+        kjson=$(get_kscreen_json)
+        cur_res=$(jq -r --arg out "$edp" '
+            .outputs[] | select(.name == $out) as $o |
+            $o.modes[] | select((.id | tostring) == ($o.currentModeId | tostring)) | "\(.size.width)x\(.size.height)"
+        ' <<< "$kjson" 2>/dev/null | head -n 1 || true)
+        [[ -n "$cur_res" && "$cur_res" != "null" ]] && res_str="$cur_res"
+    fi
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo -e " 🖥️  \033[1mDisplay Refresh Rate Controller (lhz)\033[0m"
     echo "────────────────────────────────────────────────────────────────────"
     echo -e "  Internal Panel (${edp}):"
     if ! is_internal_enabled "$edp"; then
         echo -e "    State:        \033[0;90m● Disabled (Lid Closed / External Only)\033[0m"
-        echo "    Last Rate:    ${current:-N/A} Hz (2560x1600 WQXGA OLED)"
+        echo "    Last Rate:    ${current:-N/A} Hz (${res_str})"
     elif [[ "$current" =~ 240 ]]; then
         echo -e "    Active Rate:  \033[1;32m● 240.00 Hz (Max Smoothness)\033[0m"
-        echo "    Resolution :  2560x1600 WQXGA OLED @ 240 Hz"
+        echo "    Resolution :  ${res_str} @ 240 Hz"
     elif [[ "$current" =~ 60 ]]; then
         echo -e "    Active Rate:  \033[1;33m● 60.00 Hz (Battery Saver)\033[0m"
-        echo "    Resolution :  2560x1600 WQXGA OLED @ 60 Hz"
+        echo "    Resolution :  ${res_str} @ 60 Hz"
     else
-        echo -e "    Active Rate:  $current Hz"
+        echo -e "    Active Rate:  $current Hz (${res_str})"
     fi
 
     # Display external outputs if present
