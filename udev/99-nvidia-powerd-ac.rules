@@ -1,0 +1,8 @@
+# Resync nvidia-powerd Dynamic Boost after Mains AC replug.
+# Unplugging AC under heavy GPU load (dropping to Battery/balanced) and replugging AC
+# can leave nvidia-powerd capped at 150W base TGP (enforced.power.limit = 150W) even
+# after switching back to performance mode.
+# Uses a debounced transient systemd timer (3s settle delay, 500ms accuracy, auto-collected)
+# so udev never blocks and active CUDA workloads are not interrupted.
+
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", ENV{POWER_SUPPLY_ONLINE}=="1", RUN+="/usr/bin/systemd-run --collect --no-block --unit=nvidia-powerd-resync --on-active=3 --timer-property=AccuracySec=500ms /usr/bin/systemctl try-restart nvidia-powerd.service"
