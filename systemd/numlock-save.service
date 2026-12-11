@@ -1,0 +1,15 @@
+[Unit]
+Description=Save NumLock state on session end (covers CLI reboot too)
+Documentation=file:%h/.local/bin/numlock-remember.sh
+# Stop before KWin tears down input devices (reverse of After=), so the LED stays readable
+PartOf=graphical-session.target
+After=plasma-kwin_wayland.service plasma-kwin_x11.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=%h/.local/bin/numlock-remember.sh
+
+[Install]
+WantedBy=graphical-session.target

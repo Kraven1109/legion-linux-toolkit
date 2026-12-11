@@ -11,7 +11,7 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "📦 Installing CLI tools to ~/.local/bin/..."
 mkdir -p "$HOME/.local/bin"
 find "$DIR/bin" -maxdepth 1 -type f -exec cp -v {} "$HOME/.local/bin/" \;
-chmod +x "$HOME"/.local/bin/{lbat,lmode,lhz,lcolor,lstats,lcopilot,legion-profile-osd,test-hotkey}
+chmod +x "$HOME"/.local/bin/{lbat,lmode,lhz,lcolor,lstats,lcopilot,legion-profile-osd,test-hotkey,numlock-remember.sh}
 
 # 2. Deploy default configuration (only if not already present)
 echo "⚙️  Ensuring ~/.config/legion/config.jsonc exists..."
@@ -52,11 +52,14 @@ if [[ -d "$DIR/desktop" ]]; then
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 fi
 
-echo "⚙️  Deploying legion-profile-osd user service..."
+echo "⚙️  Deploying legion user services..."
 mkdir -p "$HOME/.config/systemd/user"
 cp -v "$DIR"/systemd/*.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now legion-profile-osd.service
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    systemctl --user enable --now numlock-save.service
+fi
 
 # 6. Deploy hardware permissions (requires sudo)
 # Architecture:
