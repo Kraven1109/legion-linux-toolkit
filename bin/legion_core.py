@@ -64,7 +64,7 @@ CROSS_LOAD_STATE_PATH = os.path.join(
 DEFAULT_RAPL_MMIO_PROFILES: Dict[str, Dict[str, int]] = {
     "low-power": {"pl1_w": 30, "pl2_w": 30},
     "balanced": {"pl1_w": 45, "pl2_w": 55},
-    "performance": {"pl1_w": 55, "pl2_w": 65},
+    "performance": {"pl1_w": 65, "pl2_w": 75},
     "max-power": {"pl1_w": 65, "pl2_w": 85},
 }
 DEFAULT_RAPL_MMIO_BATTERY: Dict[str, int] = {"pl1_w": 30, "pl2_w": 30}

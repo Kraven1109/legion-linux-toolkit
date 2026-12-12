@@ -57,10 +57,10 @@ lstats -s      # Compact one-line status string
 |---|---:|---:|---:|
 | `low-power` | 30W/30W | 20W/20W | 85°C |
 | `balanced` | 45W/55W | 30W/30W | 85°C |
-| `performance` | 55W/65W | 30W/30W | 85°C |
+| `performance` | 65W/75W | 30W/30W | 85°C |
 | `max-power` / Extreme | 65W/85W | 30W/30W | 95°C |
 
-On AC, `performance` enables a dynamic 200W CPU+dGPU cross-load budget. CPU PL1/PL2 can drop from 55W/65W to 30W/30W as GPU load rises; with a GPU up to 175W, combined package readings can approach ~205W. The 200W value is a cross-load target, not a hard guarantee. Extreme deliberately omits this governor and is intended for use with external cooling.
+On AC, `performance` enables a dynamic 200W CPU+dGPU cross-load budget. CPU PL1/PL2 can drop from 65W/75W to 30W/30W as GPU load rises; with a GPU up to 175W, combined package readings can approach ~205W. The 200W value is a cross-load target, not a hard guarantee. Extreme deliberately omits this governor and is intended for use with external cooling.
 
 Sleep/resume handling covers both S3 deep sleep and s2idle where applicable. MMIO writes are read back and mismatch warnings are emitted instead of repeatedly re-asserting limits.
 
