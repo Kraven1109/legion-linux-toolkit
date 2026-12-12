@@ -68,6 +68,7 @@ DEFAULT_RAPL_MMIO_PROFILES: Dict[str, Dict[str, int]] = {
     "max-power": {"pl1_w": 65, "pl2_w": 85},
 }
 DEFAULT_RAPL_MMIO_BATTERY: Dict[str, int] = {"pl1_w": 30, "pl2_w": 30}
+DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY: Dict[str, int] = {"pl1_w": 20, "pl2_w": 20}
 RAPL_MMIO_PL1_BOUNDS_W = (15, 165)
 RAPL_MMIO_PL2_BOUNDS_W = (15, 210)
 
@@ -85,12 +86,12 @@ DEFAULT_CROSS_LOAD_PROFILES: Dict[str, Dict[str, int]] = {
 }
 
 # Hardware Intel TCC activation offset (TjMax = 105 - offset_c).
-# Acts as a silicon-level thermal safety ceiling (85C default in quiet/balanced/perf, 103C in extreme).
+# Acts as a silicon-level thermal safety ceiling (85C in quiet/balanced/perf, 95C in extreme).
 DEFAULT_TCC_OFFSETS: Dict[str, int] = {
     "low-power": 20,
     "balanced": 20,
     "performance": 20,
-    "max-power": 2,
+    "max-power": 10,
 }
 
 # --- Platform Power & Thermal Profile Definitions ---
@@ -760,6 +761,21 @@ def write_rapl_mmio_watts(pl1_w: int, pl2_w: int) -> Dict[str, Any]:
         with open(RAPL_MMIO_PL2_NODE, "w") as f2:
             f2.write(str(target_pl2_uw))
 
+        with open(RAPL_MMIO_PL1_NODE, "r") as f1, open(RAPL_MMIO_PL2_NODE, "r") as f2:
+            readback_pl1_uw = int(f1.read().strip())
+            readback_pl2_uw = int(f2.read().strip())
+
+        if readback_pl1_uw != target_pl1_uw or readback_pl2_uw != target_pl2_uw:
+            return {
+                "applied": False,
+                "changed": True,
+                "reason": "readback_mismatch",
+                "pl1_w": pl1_w,
+                "pl2_w": pl2_w,
+                "readback_pl1_w": readback_pl1_uw // 1_000_000,
+                "readback_pl2_w": readback_pl2_uw // 1_000_000,
+            }
+
         return {"applied": True, "changed": True, "pl1_w": pl1_w, "pl2_w": pl2_w}
     except Exception as e:
         return {"applied": False, "changed": False, "reason": str(e)}
@@ -809,15 +825,26 @@ def resolve_rapl_mmio_target(
         bat_cfg = rapl_cfg.get("battery", {}) if isinstance(rapl_cfg, dict) else {}
         if not isinstance(bat_cfg, dict):
             bat_cfg = {}
+        if profile_id == "low-power":
+            default_bat = DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY
+            low_cfg = bat_cfg.get("low_power", {}) if isinstance(bat_cfg.get("low_power", {}), dict) else {}
+            bat_pl1_raw = low_cfg.get("pl1_w", default_bat["pl1_w"])
+            bat_pl2_raw = low_cfg.get("pl2_w", default_bat["pl2_w"])
+        else:
+            default_bat = DEFAULT_RAPL_MMIO_BATTERY
+            low_cfg = {}
+            bat_pl1_raw = bat_cfg.get("pl1_w", default_bat["pl1_w"])
+            bat_pl2_raw = bat_cfg.get("pl2_w", default_bat["pl2_w"])
+
         bat_pl1 = _clamp_watts(
-            bat_cfg.get("pl1_w", DEFAULT_RAPL_MMIO_BATTERY["pl1_w"]),
+            bat_pl1_raw,
             RAPL_MMIO_PL1_BOUNDS_W,
-            DEFAULT_RAPL_MMIO_BATTERY["pl1_w"],
+            default_bat["pl1_w"],
         )
         bat_pl2 = _clamp_watts(
-            bat_cfg.get("pl2_w", DEFAULT_RAPL_MMIO_BATTERY["pl2_w"]),
+            bat_pl2_raw,
             RAPL_MMIO_PL2_BOUNDS_W,
-            DEFAULT_RAPL_MMIO_BATTERY["pl2_w"],
+            default_bat["pl2_w"],
         )
         pl1_w = min(pl1_w, bat_pl1)
         pl2_w = min(pl2_w, bat_pl2)

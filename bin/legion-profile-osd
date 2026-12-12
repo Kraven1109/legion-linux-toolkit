@@ -2461,6 +2461,13 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
             "(install tmpfiles.d/lenovo_rapl_mmio.conf).",
             flush=True,
         )
+    elif res.get("reason") == "readback_mismatch":
+        print(
+            "[POWER] Warning: MMIO RAPL write/readback mismatch "
+            f"(requested PL1/PL2={res.get('pl1_w')}/{res.get('pl2_w')}W, "
+            f"readback={res.get('readback_pl1_w')}/{res.get('readback_pl2_w')}W)",
+            flush=True,
+        )
 
     tcc_res = sync_tcc_offset(profile_id=profile_id, cfg=cfg)
     if tcc_res.get("changed"):

@@ -220,6 +220,11 @@ if res.get("applied"):
 if cl_cfg:
     b_w, min_w = cl_cfg["total_budget_w"], cl_cfg["min_cpu_w"]
     notes.append(f"Cross-Load ≤{b_w}W (min {min_w}W)")
+if res.get("reason") == "readback_mismatch":
+    notes.append(
+        f"RAPL mismatch: requested {res.get('pl1_w')}/{res.get('pl2_w')}W "
+        f"readback {res.get('readback_pl1_w')}/{res.get('readback_pl2_w')}W"
+    )
 tcc_max = tcc.get("tjmax_c")
 if tcc.get("applied") and tcc_max is not None:
     notes.append(f"TCC: {tcc_max}°C")
@@ -229,6 +234,9 @@ if notes:
     fi
 
     echo -e "Switched to: \033[1m$target\033[0m${rapl_msg}"
+    if [[ "$target" == "max-power" ]]; then
+        echo -e "\033[1;33m[NOTICE]\033[0m Extreme (AC): 65/85W, TCC 95°C — recommended with external cooler"
+    fi
 }
 
 cycle_next() {

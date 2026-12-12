@@ -70,8 +70,13 @@
       "performance": { "pl1_w": 55, "pl2_w": 65 },
       "max-power":   { "pl1_w": 65, "pl2_w": 85 }
     },
-    // Maximum limits enforced while running on battery (ADP* offline)
-    "battery": { "pl1_w": 30, "pl2_w": 30 }
+    // Maximum limits enforced while running on battery (ADP* offline).
+    // low_power is 20W/20W on battery; balanced/performance/extreme use 30W/30W.
+    "battery": {
+      "pl1_w": 30,
+      "pl2_w": 30,
+      "low_power": { "pl1_w": 20, "pl2_w": 20 }
+    }
   },
 
   // Dynamic CPU+GPU Cross-Load Power Budget (AC power only)
@@ -93,7 +98,7 @@
   },
 
   // Hardware Intel TCC Activation Offset (TjMax = 105 - offset_c)
-  // Silicon-level thermal ceiling: 20 = 85C, 15 = 90C, 2 = 103C (stock uncapped).
+  // Silicon-level thermal ceiling: 20 = 85C, 10 = 95C, 15 = 90C.
   // Automatically skipped if BIOS locks writes to tcc_offset_degree_celsius.
   "tcc_offset": {
     "enabled": true,
@@ -101,7 +106,7 @@
       "low-power":   20,
       "balanced":    20,
       "performance": 20,
-      "max-power":   2
+      "max-power":   10
     }
   }
 }
