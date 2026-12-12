@@ -122,6 +122,8 @@ class Ansi:
     CLEAR_TO_END = "\033[J"
     ENTER_ALT_SCREEN = "\033[?1049h"
     EXIT_ALT_SCREEN = "\033[?1049l"
+    FOCUS_REPORTING_ON = "\033[?1004h"
+    FOCUS_REPORTING_OFF = "\033[?1004l"
     HOME = "\033[H"
 
 COLOR_ENABLED = sys.stdout.isatty() and "NO_COLOR" not in os.environ
@@ -1863,14 +1865,18 @@ def run_watch_mode(
     graph_mode: str = "spark",
     show_procs_pref: Optional[bool] = None,
 ):
-    """Runs a real-time terminal dashboard with flicker-free updates and clean screen isolation."""
+    """Runs a real-time terminal dashboard with unfocused throttling and clean screen isolation."""
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     stdin_fd = sys.stdin.fileno() if is_tty else None
     old_term_settings = None
     old_sigwinch = None
+    old_sigint = None
+    old_sigterm = None
     drop_shell = False
     resized = False
     force_display = False
+    terminal_focused = True
+    focus_reporting_enabled = False
     status_msg = ""
     status_until = 0.0
     graph_modes = ("spark", "braille", "gauge")
@@ -1909,14 +1915,30 @@ def run_watch_mode(
             except Exception:
                 pass
 
+            def on_shutdown(signum, frame):
+                raise KeyboardInterrupt
+
+            try:
+                old_sigint = signal.signal(signal.SIGINT, on_shutdown)
+                old_sigterm = signal.signal(signal.SIGTERM, on_shutdown)
+            except Exception:
+                pass
+
             old_term_settings = termios.tcgetattr(stdin_fd)
             tty.setcbreak(stdin_fd)
 
             # Enter alternate screen buffer: isolates from shell scrollback history,
             # prevents mouse scrolling from dragging shell history into the viewport,
             # and leaves user's terminal completely pristine upon exit.
-            sys.stdout.write(Ansi.ENTER_ALT_SCREEN + Ansi.CURSOR_HIDE + Ansi.CLEAR_SCREEN + Ansi.HOME)
+            sys.stdout.write(
+                Ansi.ENTER_ALT_SCREEN
+                + Ansi.FOCUS_REPORTING_ON
+                + Ansi.CURSOR_HIDE
+                + Ansi.CLEAR_SCREEN
+                + Ansi.HOME
+            )
             sys.stdout.flush()
+            focus_reporting_enabled = True
         except Exception:
             is_tty = False
 
@@ -2003,7 +2025,8 @@ def run_watch_mode(
 
             while True:
                 elapsed = time.monotonic() - t_start
-                remaining = max(0.0, interval - elapsed)
+                wait_interval = max(interval, 5.0) if is_tty and not terminal_focused else interval
+                remaining = max(0.0, wait_interval - elapsed)
                 if remaining <= 0.0 or resized:
                     break
 
@@ -2032,6 +2055,14 @@ def run_watch_mode(
 
                         if not data_bytes:
                             continue
+
+                        if b"\x1b[O" in data_bytes:
+                            terminal_focused = False
+                            continue
+                        if b"\x1b[I" in data_bytes:
+                            terminal_focused = True
+                            force_display = True
+                            break
 
                         # 1. Escape sequences (multi-byte, e.g. arrow keys \x1b[A, mouse reporting \x1b[<...)
                         if data_bytes.startswith(b"\x1b"):
@@ -2104,14 +2135,30 @@ def run_watch_mode(
                     termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_term_settings)
                 except Exception:
                     pass
-            # Exit alternate screen buffer and restore cursor
-            sys.stdout.write(Ansi.CURSOR_SHOW + Ansi.EXIT_ALT_SCREEN)
-            sys.stdout.flush()
+        if is_tty or focus_reporting_enabled:
+            cleanup = Ansi.CURSOR_SHOW
+            if focus_reporting_enabled:
+                cleanup += Ansi.FOCUS_REPORTING_OFF
+            cleanup += Ansi.EXIT_ALT_SCREEN
+            try:
+                sys.stdout.write(cleanup)
+                sys.stdout.flush()
+            except Exception:
+                pass
 
         if old_sigwinch is not None:
             try:
                 import signal
                 signal.signal(signal.SIGWINCH, old_sigwinch)
+            except Exception:
+                pass
+        if old_sigint is not None or old_sigterm is not None:
+            try:
+                import signal
+                if old_sigint is not None:
+                    signal.signal(signal.SIGINT, old_sigint)
+                if old_sigterm is not None:
+                    signal.signal(signal.SIGTERM, old_sigterm)
             except Exception:
                 pass
 
@@ -2147,7 +2194,7 @@ def main():
         epilog="""
 Examples:
   lstats               Show comprehensive hardware & platform status snapshot
-  lstats -w            Launch live-updating real-time monitor (1s interval)
+  lstats -w            Launch real-time monitor (1s; 5s while unfocused)
   lstats -w 0.5        Launch live monitor updating every 500ms
   lstats -j            Export complete telemetry tree as structured JSON
   lstats -s            Print compact single-line telemetry string
@@ -2157,7 +2204,7 @@ Examples:
         "-w", "--watch",
         nargs="?", const=1.0, type=float, default=None,
         metavar="INTERVAL",
-        help="Run in live continuous watch mode (default interval: 1.0s)",
+        help="Run in live continuous watch mode (default: 1.0s; 5s minimum interval when unfocused)",
     )
     parser.add_argument(
         "-j", "--json",

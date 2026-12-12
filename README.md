@@ -45,7 +45,8 @@ Native, zero-overhead hardware control suite and event-driven OSD daemon for the
 
 ```bash
 lstats         # Instant snapshot TUI dashboard (<15ms)
-lstats -w      # Real-time interactive watch mode (1s interval, 'q' to exit)
+lstats -w      # Real-time watch mode (1s; throttles to 5s while unfocused)
+lstats -w 0.5  # 500ms while focused (5s minimum while unfocused)
 lstats -j      # Export structured JSON for Waybar / Polybar / scripts
 lstats -s      # Compact one-line status string
 ```
