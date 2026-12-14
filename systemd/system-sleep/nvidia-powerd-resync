@@ -1,0 +1,9 @@
+#!/bin/sh
+# Re-sync nvidia-powerd Dynamic Boost after S3/s2idle/hibernate resume on AC power.
+# Arms the shared debounced timer so resume and AC uevents coalesce into a single
+# restart ordered after nvidia-resume.service (skipped automatically on battery).
+case "$1" in
+    post)
+        /usr/bin/systemctl start --no-block nvidia-powerd-resync.timer >/dev/null 2>&1 || true
+        ;;
+esac

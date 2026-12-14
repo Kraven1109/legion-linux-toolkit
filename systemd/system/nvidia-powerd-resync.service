@@ -1,0 +1,11 @@
+[Unit]
+Description=Resync NVIDIA Dynamic Boost after AC replug or suspend resume
+Documentation=file:/etc/udev/rules.d/99-nvidia-powerd-ac.rules
+ConditionPathExists=/usr/lib/systemd/system/nvidia-powerd.service
+ConditionACPower=true
+After=nvidia-resume.service systemd-suspend.service systemd-hibernate.service systemd-suspend-then-hibernate.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/systemctl reset-failed nvidia-powerd.service
+ExecStart=/usr/bin/systemctl restart nvidia-powerd.service

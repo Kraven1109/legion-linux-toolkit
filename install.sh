@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $EUID -eq 0 ]]; then
+    echo "[ERROR] Do not run ./install.sh with sudo or as root." >&2
+    echo "Run it as your normal desktop user; the installer requests sudo only for /etc system files." >&2
+    exit 1
+fi
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -66,28 +72,24 @@ fi
 #   /etc/tmpfiles.d/ → ONLY for static /sys/ sysfs nodes (lbat, lmode)
 #   /etc/udev/rules.d/ → ALL /dev/input/ devices (tmpfiles 'z' does NOT follow symlinks)
 echo "🔒 Configuring hardware permissions (/etc/tmpfiles.d/ and /etc/udev/rules.d/)..."
-if [[ $EUID -ne 0 ]]; then
-    # sysfs nodes: battery conservation, platform profile & MMIO RAPL limits
-    sudo cp -v "$DIR"/tmpfiles.d/*.conf /etc/tmpfiles.d/
-    for conf in "$DIR"/tmpfiles.d/*.conf; do
-        sudo systemd-tmpfiles --create "/etc/tmpfiles.d/$(basename "$conf")"
-    done
+sudo install -Dm644 "$DIR"/systemd/system/nvidia-powerd-resync.service /etc/systemd/system/nvidia-powerd-resync.service
+sudo install -Dm644 "$DIR"/systemd/system/nvidia-powerd-resync.timer /etc/systemd/system/nvidia-powerd-resync.timer
+sudo install -Dm755 "$DIR"/systemd/system-sleep/nvidia-powerd-resync /usr/lib/systemd/system-sleep/nvidia-powerd-resync
+sudo install -Dm644 "$DIR"/polkit/50-nvidia-powerd-resync.rules /etc/polkit-1/rules.d/50-nvidia-powerd-resync.rules
+sudo systemctl daemon-reload
 
-    # /dev/input/ devices & external DRM connector status nodes
-    if [[ -d "$DIR/udev" ]]; then
-        sudo cp -v "$DIR"/udev/*.rules /etc/udev/rules.d/
-        sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input && sudo udevadm trigger --subsystem-match=drm
-    fi
-else
-    cp -v "$DIR"/tmpfiles.d/*.conf /etc/tmpfiles.d/
-    for conf in "$DIR"/tmpfiles.d/*.conf; do
-        systemd-tmpfiles --create "/etc/tmpfiles.d/$(basename "$conf")"
-    done
+# sysfs nodes: battery conservation, platform profile & MMIO RAPL limits
+sudo cp -v "$DIR"/tmpfiles.d/*.conf /etc/tmpfiles.d/
+for conf in "$DIR"/tmpfiles.d/*.conf; do
+    sudo systemd-tmpfiles --create "/etc/tmpfiles.d/$(basename "$conf")"
+done
 
-    if [[ -d "$DIR/udev" ]]; then
-        cp -v "$DIR"/udev/*.rules /etc/udev/rules.d/
-        udevadm control --reload-rules && udevadm trigger --subsystem-match=input && udevadm trigger --subsystem-match=drm
-    fi
+# /dev/input/ devices & external DRM connector status nodes
+if [[ -d "$DIR/udev" ]]; then
+    sudo cp -v "$DIR"/udev/*.rules /etc/udev/rules.d/
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger --subsystem-match=input
+    sudo udevadm trigger --subsystem-match=drm
 fi
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

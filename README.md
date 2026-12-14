@@ -23,7 +23,7 @@ Native, zero-overhead hardware control suite and event-driven OSD daemon for the
 | :--- | :--- | :--- |
 | **`lstats`** | Hardware & Platform Telemetry CLI | `lstats` (2×2 TUI dashboard), `-w` (Interactive live TUI), `-j` (JSON), `-s` (Short) |
 | **`lbat`** | Battery Conservation Mode | `status`, `on` (~80% cap), `off` (100% full), `toggle` |
-| **`lmode`** | Power & Thermal Manager | `status`, `next` (Fn+Q loop), `quiet`, `balanced`, `perf`, `extreme` |
+| **`lmode`** | Power & Thermal Manager | `status`, `next` (Fn+Q loop), `quiet`, `balanced`, `perf`, `extreme`, `fix` |
 | **`lhz`** | Display Refresh Rate & Recovery | `status`, `toggle` (eDP 240/60Hz or external Hz cycle), `240`, `60`, `fix` |
 | **`lcolor`** | Display Color Profile Manager | `status`, `cycle` (Fn+L), `set <name>`, `list` |
 | **`lcopilot`** | External Keyboard & CLI Copilot Trigger | `auto` (Tap <0.3s / Hold >=0.3s mimic), `tap`, `hold`, `fn-n` |
@@ -74,6 +74,8 @@ To deploy or update all tools, services, icons, and permissions on your system:
 ./install.sh
 ```
 
+Run this installer as your normal desktop user, not with `sudo` or from a root shell. It handles the user files under `$HOME` and requests sudo only for `/etc` permissions, udev rules, and system units.
+
 ---
 
 ## 📁 Repository Layout
@@ -101,15 +103,24 @@ legion-linux-toolkit/
 │   ├── extreme.svg
 │   ├── performance.svg
 │   └── quiet.svg
-├── systemd/                 # User service unit
-│   └── legion-profile-osd.service
+├── polkit/                  # Polkit rule for passwordless nvidia-powerd-resync.timer (/etc/polkit-1/rules.d/)
+│   └── 50-nvidia-powerd-resync.rules
+├── systemd/                 # User & system units + sleep hook
+│   ├── legion-profile-osd.service
+│   ├── numlock-save.service
+│   ├── system/
+│   │   ├── nvidia-powerd-resync.service
+│   │   └── nvidia-powerd-resync.timer
+│   └── system-sleep/
+│       └── nvidia-powerd-resync
 ├── tmpfiles.d/              # Boot-time permission configurations (/etc/tmpfiles.d/)
 │   ├── lenovo_conservation.conf
 │   ├── lenovo_drm_dpms.conf
 │   ├── lenovo_platform_profile.conf
 │   └── lenovo_rapl_mmio.conf
-├── udev/                    # Udev rules for sudo-less hardware evdev access (/etc/udev/rules.d/)
-│   └── 99-lenovo-input.rules
+├── udev/                    # Udev rules (/etc/udev/rules.d/)
+│   ├── 99-lenovo-input.rules
+│   └── 99-nvidia-powerd-ac.rules
 └── install.sh               # 1-click installer and deployer
 ```
 

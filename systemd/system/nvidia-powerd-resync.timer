@@ -1,0 +1,8 @@
+[Unit]
+Description=Debounce NVIDIA Dynamic Boost resync after AC replug
+
+[Timer]
+OnActiveSec=3s
+AccuracySec=500ms
+Unit=nvidia-powerd-resync.service
+RemainAfterElapse=no

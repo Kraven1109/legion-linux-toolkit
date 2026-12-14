@@ -108,5 +108,17 @@
       "performance": 20,
       "max-power":   10
     }
+  },
+
+  // AC Power & GPU TGP Guard (Legion Gen 10 SBIOS + nvidia-powerd)
+  // - promote_low_power_on_ac: On Battery -> AC plug or S3 resume onto AC, promote
+  //   low-power (e.g. from LowBattery power-saver) to balanced so AC does not stay
+  //   silently capped at Quiet TGP. Manual lmode quiet on AC is untouched.
+  // - min_perf_tgp_w: Minimum expected enforced GPU power limit (W) in performance/
+  //   max-power on AC when dGPU is active (never wakes D3cold). If lower, cycles
+  //   balanced -> target and triggers nvidia-powerd-resync.timer.
+  "power_guard": {
+    "promote_low_power_on_ac": true,
+    "min_perf_tgp_w": 140
   }
 }

@@ -94,6 +94,12 @@ DEFAULT_TCC_OFFSETS: Dict[str, int] = {
     "max-power": 10,
 }
 
+# AC Power & GPU TGP Guard defaults (Legion Gen 10 SBIOS + nvidia-powerd).
+DEFAULT_POWER_GUARD: Dict[str, Any] = {
+    "promote_low_power_on_ac": True,
+    "min_perf_tgp_w": 140,
+}
+
 # --- Platform Power & Thermal Profile Definitions ---
 
 PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -1081,6 +1087,185 @@ def sync_tcc_offset(profile_id: Optional[str] = None, cfg: Optional[Dict[str, An
         return {"applied": False, "changed": False, "reason": "bios_locked", "profile": profile_id}
     except OSError as e:
         return {"applied": False, "changed": False, "reason": f"os_error:{e.errno}", "profile": profile_id}
+
+
+def get_power_guard_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Reads AC power & GPU TGP guard settings from config.jsonc/config.json."""
+    if cfg is None:
+        cfg, _ = load_config()
+    raw = cfg.get("power_guard", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    promote = raw.get("promote_low_power_on_ac", DEFAULT_POWER_GUARD["promote_low_power_on_ac"])
+    min_tgp = _clamp_watts(
+        raw.get("min_perf_tgp_w", DEFAULT_POWER_GUARD["min_perf_tgp_w"]),
+        (80, 175),
+        DEFAULT_POWER_GUARD["min_perf_tgp_w"],
+    )
+    return {
+        "promote_low_power_on_ac": bool(promote),
+        "min_perf_tgp_w": min_tgp,
+    }
+
+
+def get_nvidia_enforced_power_limit_w() -> Optional[float]:
+    """
+    Queries current GPU enforced.power.limit (W) via nvidia-smi without ever waking a
+    D3cold-suspended dGPU or leaking an NVML handle in a long-lived daemon process.
+    """
+    if is_nvidia_gpu_suspended():
+        return None
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        res = subprocess.run(
+            [smi, "--query-gpu=enforced.power.limit", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        first_line = (res.stdout or "").strip().splitlines()[0].strip()
+        return float(first_line)
+    except Exception:
+        return None
+
+
+def trigger_nvidia_powerd_resync() -> bool:
+    """
+    Non-interactively arms the debounced system nvidia-powerd-resync.timer on AC power.
+    Returns True if started (requires polkit/50-nvidia-powerd-resync.rules for non-root).
+    """
+    if not is_ac_online():
+        return False
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False
+    try:
+        res = subprocess.run(
+            [systemctl, "--no-ask-password", "start", "--no-block", "nvidia-powerd-resync.timer"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def auto_promote_low_power_on_ac(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    On Battery -> AC transition or S3 resume onto AC, promotes 'low-power' (e.g. set by
+    LowBattery power-saver) to 'balanced' so the system does not stay silently capped
+    at Quiet TGP on AC. Manual low-power selection while already on AC is untouched.
+    """
+    pg = get_power_guard_config(cfg)
+    if not pg["promote_low_power_on_ac"] or not is_ac_online():
+        return {"promoted": False, "reason": "disabled_or_battery"}
+
+    if not os.path.isfile(PLATFORM_PROFILE_NODE):
+        return {"promoted": False, "reason": "sysfs_missing"}
+    try:
+        with open(PLATFORM_PROFILE_NODE, "r") as f:
+            cur = f.read().strip()
+    except Exception:
+        return {"promoted": False, "reason": "read_error"}
+
+    if cur != "low-power":
+        return {"promoted": False, "profile": cur, "reason": "not_low_power"}
+
+    choices_node = "/sys/firmware/acpi/platform_profile_choices"
+    if os.path.isfile(choices_node):
+        try:
+            with open(choices_node, "r") as f:
+                choices = f.read().split()
+            if "balanced" not in choices:
+                return {"promoted": False, "profile": cur, "reason": "balanced_unsupported"}
+        except Exception:
+            pass
+
+    if not os.access(PLATFORM_PROFILE_NODE, os.W_OK):
+        return {"promoted": False, "profile": cur, "reason": "permission_denied"}
+
+    try:
+        with open(PLATFORM_PROFILE_NODE, "w") as f:
+            f.write("balanced")
+        return {"promoted": True, "from": "low-power", "profile": "balanced"}
+    except Exception as e:
+        return {"promoted": False, "profile": cur, "reason": f"write_error:{e}"}
+
+
+def verify_and_recover_gpu_tgp(
+    profile_id: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    force_cycle: bool = False,
+) -> Dict[str, Any]:
+    """
+    Verifies GPU enforced.power.limit when in performance/max-power on AC (without waking
+    a D3cold GPU). If stuck below min_perf_tgp_w (or force_cycle=True), cycles
+    balanced -> target profile on platform_profile and arms nvidia-powerd-resync.timer.
+    """
+    if not is_ac_online():
+        return {"checked": False, "ok": True, "recovered": False, "reason": "battery"}
+
+    if not profile_id and os.path.isfile(PLATFORM_PROFILE_NODE):
+        try:
+            with open(PLATFORM_PROFILE_NODE, "r") as f:
+                profile_id = f.read().strip()
+        except Exception:
+            profile_id = ""
+
+    if not force_cycle and profile_id not in ("performance", "max-power"):
+        return {"checked": False, "ok": True, "recovered": False, "reason": "profile_not_high_tgp", "profile": profile_id}
+
+    if not force_cycle and is_nvidia_gpu_suspended():
+        return {"checked": False, "ok": True, "recovered": False, "reason": "d3cold", "profile": profile_id}
+
+    pg = get_power_guard_config(cfg)
+    min_tgp_w = pg["min_perf_tgp_w"]
+    before_w = get_nvidia_enforced_power_limit_w()
+
+    if not force_cycle and (before_w is None or before_w >= min_tgp_w):
+        return {
+            "checked": before_w is not None,
+            "ok": True,
+            "recovered": False,
+            "enforced_w": before_w,
+            "min_tgp_w": min_tgp_w,
+            "profile": profile_id,
+        }
+
+    cycled = False
+    if profile_id in ("performance", "max-power") and os.access(PLATFORM_PROFILE_NODE, os.W_OK):
+        try:
+            with open(PLATFORM_PROFILE_NODE, "w") as f:
+                f.write("balanced")
+            time.sleep(0.25)
+            with open(PLATFORM_PROFILE_NODE, "w") as f:
+                f.write(profile_id)
+            time.sleep(0.4)
+            cycled = True
+        except Exception:
+            cycled = False
+
+    resync_triggered = trigger_nvidia_powerd_resync()
+    after_w = get_nvidia_enforced_power_limit_w()
+    ok_now = (after_w is None) or (after_w >= min_tgp_w)
+    return {
+        "checked": True,
+        "ok": ok_now,
+        "recovered": cycled or resync_triggered,
+        "cycled": cycled,
+        "resync_triggered": resync_triggered,
+        "before_w": before_w,
+        "after_w": after_w,
+        "min_tgp_w": min_tgp_w,
+        "profile": profile_id,
+    }
 
 
 def send_daemon_ipc(cmd: str) -> bool:
@@ -2284,15 +2469,35 @@ class NvmlTelemetry:
         if cache and cache.get("name"):
             self.name = cache.get("name", self.name)
             self.driver_version = cache.get("driver", self.driver_version)
-            self.firmware = cache.get("firmware") or proc_info.get("firmware") or ""
+            self.firmware = cache.get("firmware") or ""
             self.memory_total_mib = cache.get("memory_total_mib")
             self.power_limit_w = cache.get("power_limit_w")
-        else:
-            self.name = proc_info.get("name", self.name)
-            self.driver_version = proc_info.get("driver", self.driver_version)
-            self.firmware = proc_info.get("firmware", "")
+
+        # Live procfs always supersedes stale cache for model/driver/firmware (never wakes D3cold).
+        proc_updated = False
+        if proc_info.get("name") and proc_info["name"] != "NVIDIA GPU":
+            if proc_info["name"] != self.name:
+                self.name = proc_info["name"]
+                proc_updated = True
+        if proc_info.get("driver") and proc_info["driver"] != "N/A":
+            if proc_info["driver"] != self.driver_version:
+                self.driver_version = proc_info["driver"]
+                proc_updated = True
+        if proc_info.get("firmware"):
+            if proc_info["firmware"] != self.firmware:
+                self.firmware = proc_info["firmware"]
+                proc_updated = True
         if not self.firmware and self.driver_version != "N/A":
             self.firmware = self.driver_version
+            proc_updated = True
+        if cache and proc_updated:
+            _save_gpu_cache({
+                "name": self.name,
+                "driver": self.driver_version,
+                "firmware": self.firmware,
+                "memory_total_mib": self.memory_total_mib,
+                "power_limit_w": self.power_limit_w,
+            })
 
         if not allow_wake and is_nvidia_gpu_suspended():
             self.suspended = True

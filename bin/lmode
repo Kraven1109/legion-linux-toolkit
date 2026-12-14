@@ -190,22 +190,43 @@ set_mode() {
         exit 1
     fi
 
-    if [[ ! -w "$NODE" ]]; then
-        echo "$target" | sudo tee "$NODE" >/dev/null
-    else
-        echo "$target" > "$NODE"
+    local prev=""
+    prev=$(cat "$NODE" 2>/dev/null || true)
+
+    write_profile() {
+        local val="$1"
+        if [[ ! -w "$NODE" ]]; then
+            echo "$val" | sudo tee "$NODE" >/dev/null
+        else
+            echo "$val" > "$NODE"
+        fi
+    }
+
+    # Avoid direct low-power -> performance/max-power jumps on Legion Gen 10 WMI/EC.
+    # Stepping briefly through balanced mirrors the hardware Fn+Q loop and prevents
+    # SBIOS/EC from retaining Quiet-mode GPU TGP caps after Battery/S3 wake.
+    if [[ "$prev" == "low-power" && ( "$target" == "performance" || "$target" == "max-power" ) ]]; then
+        if [[ " $choices_str " =~ [[:space:]]balanced[[:space:]] ]]; then
+            write_profile "balanced"
+            sleep 0.2
+        fi
     fi
+
+    write_profile "$target"
 
     local rapl_msg=""
     if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/legion_core.py" ]]; then
         rapl_msg=$(python3 -c '
-import sys
+import sys, time
 sys.path.insert(0, sys.argv[1])
 from legion_core import (
     get_cross_load_profile_config,
+    is_ac_online,
+    is_nvidia_gpu_suspended,
     send_daemon_ipc,
     sync_rapl_mmio,
     sync_tcc_offset,
+    verify_and_recover_gpu_tgp,
 )
 target = sys.argv[2]
 res = sync_rapl_mmio(profile_id=target)
@@ -228,6 +249,16 @@ if res.get("reason") == "readback_mismatch":
 tcc_max = tcc.get("tjmax_c")
 if tcc.get("applied") and tcc_max is not None:
     notes.append(f"TCC: {tcc_max}°C")
+if target in ("performance", "max-power") and is_ac_online() and not is_nvidia_gpu_suspended():
+    time.sleep(0.35)
+    tgp = verify_and_recover_gpu_tgp(profile_id=target)
+    if tgp.get("recovered"):
+        bw = tgp.get("before_w")
+        aw = tgp.get("after_w")
+        bw_s = f"{bw:.0f}W" if bw is not None else "?"
+        aw_s = f"{aw:.0f}W" if aw is not None else "?"
+        extra = " + powerd resync" if tgp.get("resync_triggered") else " (run: lmode fix)"
+        notes.append(f"GPU TGP recovered: {bw_s}->{aw_s}{extra}")
 if notes:
     print(" (" + " • ".join(notes) + ")")
 ' "$SCRIPT_DIR" "$target" || true)
@@ -237,6 +268,69 @@ if notes:
     if [[ "$target" == "max-power" ]]; then
         echo -e "\033[1;33m[NOTICE]\033[0m Extreme (AC): 65/85W, TCC 95°C — recommended with external cooler"
     fi
+}
+
+fix_gpu_tgp() {
+    local current
+    current=$(cat "$NODE" 2>/dev/null || echo "")
+    local target="${1:-$current}"
+    case "$target" in
+        perf|performance|3) target="performance" ;;
+        extreme|max|max-power|4) target="max-power" ;;
+        balanced|auto|2) target="balanced" ;;
+        quiet|low|low-power|1) target="low-power" ;;
+        "") target="performance" ;;
+    esac
+
+    echo "🔧 Resyncing platform profile ($target), MMIO RAPL, and NVIDIA Dynamic Boost..."
+    if [[ "$target" == "performance" || "$target" == "max-power" ]]; then
+        if [[ ! -w "$NODE" ]]; then
+            echo "balanced" | sudo tee "$NODE" >/dev/null
+            sleep 0.25
+            echo "$target" | sudo tee "$NODE" >/dev/null
+        else
+            echo "balanced" > "$NODE"
+            sleep 0.25
+            echo "$target" > "$NODE"
+        fi
+    fi
+
+    local resync_ok=0
+    if systemctl --no-ask-password start --no-block nvidia-powerd-resync.timer >/dev/null 2>&1; then
+        resync_ok=1
+        echo "   • Armed nvidia-powerd-resync.timer (3s settle)"
+    else
+        echo "   • Triggering nvidia-powerd-resync.timer via sudo..."
+        if sudo systemctl start --no-block nvidia-powerd-resync.timer; then
+            resync_ok=1
+        fi
+    fi
+
+    if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/legion_core.py" ]]; then
+        python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from legion_core import send_daemon_ipc, sync_rapl_mmio, sync_tcc_offset
+sync_rapl_mmio(profile_id=sys.argv[2])
+sync_tcc_offset(profile_id=sys.argv[2])
+send_daemon_ipc("sync_rapl")
+' "$SCRIPT_DIR" "$target" || true
+    fi
+
+    if [[ $resync_ok -eq 1 ]]; then
+        sleep 3.5
+    else
+        sleep 0.5
+    fi
+
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local gpu_line
+        gpu_line=$(nvidia-smi --query-gpu=pstate,power.draw,enforced.power.limit,clocks.gr,clocks.mem --format=csv,noheader 2>/dev/null || true)
+        if [[ -n "$gpu_line" ]]; then
+            echo "   • GPU state: $gpu_line"
+        fi
+    fi
+    get_status
 }
 
 cycle_next() {
@@ -268,6 +362,7 @@ Usage: lmode [command|profile]
 Commands:
   status, (none)        Show active mode, live fan RPM, and all available device profiles
   next, toggle          Cycle to next mode (Fn+Q equivalent loop)
+  fix [profile]         Cycle profile + resync RAPL & nvidia-powerd if GPU TGP is stuck
   help, -h              Show this help message
 
 Direct Profile Shortcuts (Adaptive):
@@ -290,6 +385,9 @@ case "$cmd" in
         ;;
     next|toggle)
         cycle_next
+        ;;
+    fix|recover|resync)
+        fix_gpu_tgp "${2:-}"
         ;;
     quiet|low|1)
         set_mode "low-power"

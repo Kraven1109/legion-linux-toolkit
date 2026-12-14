@@ -46,6 +46,7 @@ from legion_core import (
     HOTKEY_NODE,
     ICON_DIR,
     IPC_SOCKET_PATH,
+    auto_promote_low_power_on_ac,
     ensure_gui_environment,
     get_cross_load_profile_config,
     is_ac_online,
@@ -53,6 +54,7 @@ from legion_core import (
     load_config,
     sync_rapl_mmio,
     sync_tcc_offset,
+    verify_and_recover_gpu_tgp,
     write_cross_load_state,
     write_rapl_mmio_watts,
 )
@@ -2429,6 +2431,59 @@ class CrossLoadGovernor:
 _cross_load_gov = CrossLoadGovernor()
 _last_ac_online_state = None
 _tcc_warned_reason = None
+_tgp_guard_lock = threading.Lock()
+_tgp_guard_in_flight = False
+_tgp_guard_last_recovery_ts = 0.0
+
+
+def _schedule_gpu_tgp_guard(profile_id: str, cfg: dict) -> None:
+    """
+    Runs a single-flight, non-blocking check 1.2s after entering performance/max-power
+    on AC. Never wakes a D3cold GPU. If enforced.power.limit is stuck below min_perf_tgp_w,
+    cycles balanced -> profile_id and arms nvidia-powerd-resync.timer (15s cooldown).
+    """
+    global _tgp_guard_in_flight
+    if profile_id not in ("performance", "max-power") or not is_ac_online():
+        return
+    with _tgp_guard_lock:
+        if _tgp_guard_in_flight:
+            return
+        if (time.monotonic() - _tgp_guard_last_recovery_ts) < 15.0:
+            return
+        _tgp_guard_in_flight = True
+
+    def _run():
+        global _tgp_guard_in_flight, _tgp_guard_last_recovery_ts
+        try:
+            time.sleep(1.2)
+            if not is_ac_online() or is_nvidia_gpu_suspended():
+                return
+            try:
+                with open(NODE, "r") as f:
+                    live_prof = f.read().strip()
+            except Exception:
+                return
+            if live_prof != profile_id:
+                return
+            res = verify_and_recover_gpu_tgp(profile_id=profile_id, cfg=cfg)
+            if res.get("recovered"):
+                with _tgp_guard_lock:
+                    _tgp_guard_last_recovery_ts = time.monotonic()
+                bw = res.get("before_w")
+                aw = res.get("after_w")
+                bw_s = f"{bw:.0f}W" if bw is not None else "?"
+                aw_s = f"{aw:.0f}W" if aw is not None else "?"
+                resync_s = " + nvidia-powerd-resync" if res.get("resync_triggered") else ""
+                print(
+                    f"[POWER/TGP_GUARD] {profile_id} (AC) stuck at {bw_s} (<{res.get('min_tgp_w')}W) ➔ "
+                    f"cycled balanced➔{profile_id}{resync_s} (now {aw_s})",
+                    flush=True,
+                )
+        finally:
+            with _tgp_guard_lock:
+                _tgp_guard_in_flight = False
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def apply_rapl_mmio(profile_id=None, source="PROFILE"):
@@ -2436,6 +2491,7 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
     global _last_ac_online_state, _tcc_warned_reason
 
     ac_now = is_ac_online()
+    ac_became_online = (_last_ac_online_state is False and ac_now is True)
     # On noisy battery power_supply uevents where AC online state didn't change and the
     # cross-load governor is already managing live PL1/PL2, avoid clobbering active clamps.
     if source == "UEVENT" and _last_ac_online_state == ac_now and _cross_load_gov.is_running():
@@ -2443,6 +2499,15 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
     _last_ac_online_state = ac_now
 
     cfg, _ = load_config()
+    if ac_now and (source == "S3_RESUME" or (source == "UEVENT" and ac_became_online)):
+        promo = auto_promote_low_power_on_ac(cfg=cfg)
+        if promo.get("promoted"):
+            profile_id = promo["profile"]
+            print(
+                f"[POWER/GUARD] Promoted low-power ➔ {profile_id} on AC ({source})",
+                flush=True,
+            )
+
     force_restart = source in ("PROFILE", "IPC", "INIT", "S3_RESUME")
     if force_restart:
         _cross_load_gov.stop()
@@ -2493,7 +2558,10 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
                     flush=True,
                 )
 
-    _cross_load_gov.sync(profile_id=profile_id or res.get("profile"), cfg=cfg, force_restart=force_restart)
+    eff_profile = profile_id or res.get("profile")
+    _cross_load_gov.sync(profile_id=eff_profile, cfg=cfg, force_restart=force_restart)
+    if ac_now and eff_profile in ("performance", "max-power") and source in ("PROFILE", "IPC", "S3_RESUME", "UEVENT"):
+        _schedule_gpu_tgp_guard(eff_profile, cfg)
 
 
 def get_copilot_config():
