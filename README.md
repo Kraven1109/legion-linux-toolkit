@@ -107,7 +107,6 @@ legion-linux-toolkit/
 │   └── 50-nvidia-powerd-resync.rules
 ├── systemd/                 # User & system units + sleep hook
 │   ├── legion-profile-osd.service
-│   ├── numlock-save.service
 │   ├── system/
 │   │   ├── nvidia-powerd-resync.service
 │   │   └── nvidia-powerd-resync.timer

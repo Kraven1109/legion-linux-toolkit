@@ -562,6 +562,7 @@ class SystemDBusListener(SessionDBusListener):
     BUS_LABEL = "System DBus"
     MATCH_RULES = (
         "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+        "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForShutdown'",
     )
 
     def _resolve_bus_path(self):
@@ -2435,6 +2436,141 @@ _tgp_guard_lock = threading.Lock()
 _tgp_guard_in_flight = False
 _tgp_guard_last_recovery_ts = 0.0
 
+# --- Live Event-Driven NumLock Persistence (Zero Shutdown/Plymouth Race) ---
+_NUMLOCK_EVIOCGLED = 0x80084519
+_numlock_lock = threading.Lock()
+_numlock_timer = None
+_numlock_shutting_down = False
+_numlock_last_saved = None  # KDE kcminputrc value: "0" (force on), "1" (force off)
+
+
+def _is_graphical_session_active() -> bool:
+    """
+    Checks /run/systemd/users/<uid> and its DISPLAY session file (zero subprocesses)
+    to ensure the Wayland/X11 session is actively on-seat (not closing or switched
+    to a Plymouth/TTY console that resets keyboard LEDs to 0).
+    """
+    uid = os.getuid()
+    user_file = f"/run/systemd/users/{uid}"
+    try:
+        disp_sid = None
+        user_state = ""
+        with open(user_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("DISPLAY="):
+                    disp_sid = line.split("=", 1)[1].strip()
+                elif line.startswith("STATE="):
+                    user_state = line.split("=", 1)[1].strip()
+        if user_state != "active" or not disp_sid:
+            return False
+        sess_file = f"/run/systemd/sessions/{disp_sid}"
+        s_active = ""
+        s_state = ""
+        s_type = ""
+        with open(sess_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("ACTIVE="):
+                    s_active = line.split("=", 1)[1].strip()
+                elif line.startswith("STATE="):
+                    s_state = line.split("=", 1)[1].strip()
+                elif line.startswith("TYPE="):
+                    s_type = line.split("=", 1)[1].strip()
+        return s_active == "1" and s_state == "active" and s_type in ("wayland", "x11")
+    except Exception:
+        return False
+
+
+def _read_kbd_numlock_led(fd: int):
+    """Reads live LED_NUML state from an open evdev fd via EVIOCGLED."""
+    try:
+        buf = bytearray(8)
+        fcntl.ioctl(fd, _NUMLOCK_EVIOCGLED, buf)
+        return bool(struct.unpack("<Q", buf)[0] & 1)
+    except Exception:
+        return None
+
+
+def _cancel_numlock_save(mark_shutting_down: bool = False) -> None:
+    global _numlock_timer, _numlock_shutting_down
+    with _numlock_lock:
+        if mark_shutting_down:
+            _numlock_shutting_down = True
+        if _numlock_timer is not None:
+            try:
+                _numlock_timer.cancel()
+            except Exception:
+                pass
+            _numlock_timer = None
+
+
+def _write_numlock_kcminputrc(led_on: bool, source: str = "LED") -> None:
+    global _numlock_last_saved
+    with _numlock_lock:
+        if _numlock_shutting_down:
+            return
+    if not _is_graphical_session_active():
+        return
+    kw = shutil.which("kwriteconfig6")
+    if not kw:
+        return
+    # KDE Plasma kcminputrc [Keyboard] NumLock: 0 = force on, 1 = force off
+    target_val = "0" if led_on else "1"
+    # Read existing value so we avoid unnecessary disk writes
+    cur_val = _numlock_last_saved
+    if cur_val is None:
+        kr = shutil.which("kreadconfig6")
+        if kr:
+            try:
+                r = subprocess.run(
+                    [kr, "--file", "kcminputrc", "--group", "Keyboard", "--key", "NumLock"],
+                    capture_output=True, text=True, timeout=2.0, check=False,
+                )
+                if r.returncode == 0:
+                    cur_val = r.stdout.strip()
+            except Exception:
+                pass
+    if cur_val == target_val:
+        _numlock_last_saved = target_val
+        return
+    try:
+        r = subprocess.run(
+            [kw, "--file", "kcminputrc", "--group", "Keyboard", "--key", "NumLock", target_val],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+        if r.returncode == 0:
+            _numlock_last_saved = target_val
+            state_lbl = "ON" if led_on else "OFF"
+            print(f"[NUMLOCK/{source}] Saved state: {state_lbl} (kcminputrc NumLock={target_val})", flush=True)
+    except Exception:
+        pass
+
+
+def _schedule_numlock_save(led_on: bool) -> None:
+    """
+    Debounces EV_LED(LED_NUML) writes by 0.35s so shutdown/Plymouth VT LED resets
+    are caught by PrepareForShutdown or session-inactive checks before touching disk.
+    """
+    global _numlock_timer
+    with _numlock_lock:
+        if _numlock_shutting_down:
+            return
+        if _numlock_timer is not None:
+            try:
+                _numlock_timer.cancel()
+            except Exception:
+                pass
+
+        def _commit():
+            global _numlock_timer
+            with _numlock_lock:
+                _numlock_timer = None
+            _write_numlock_kcminputrc(led_on, source="LED")
+
+        t = threading.Timer(0.35, _commit)
+        t.daemon = True
+        _numlock_timer = t
+        t.start()
+
 
 def _schedule_gpu_tgp_guard(profile_id: str, cfg: dict) -> None:
     """
@@ -3625,11 +3761,14 @@ def main():
         except Exception:
             pass
 
-    # 3. Register ITE Keyboard node for Copilot Key
+    # 3. Register ITE Keyboard node for Copilot Key & live NumLock LED persistence
     kbd_fd, kbd_path = find_keyboard_fd()
     if kbd_fd:
         poller.register(kbd_fd, select.POLLIN | select.POLLERR)
         print(f"[INIT] Successfully hooked keyboard on {kbd_path}", flush=True)
+        init_numl = _read_kbd_numlock_led(kbd_fd)
+        if init_numl is not None:
+            _write_numlock_kcminputrc(init_numl, source="INIT")
     else:
         print("[INIT] Notice: ITE Keyboard node not accessible without read permissions.", flush=True)
 
@@ -3696,6 +3835,7 @@ def main():
     sys_dbus_retry_after = 0.0
 
     def _handle_sigterm(_signum, _frame):
+        _cancel_numlock_save(mark_shutting_down=True)
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -3819,6 +3959,10 @@ def main():
                                 sleeping = bool(arg0)
                                 _cross_load_gov.on_prepare_for_sleep(sleeping)
                                 _idle_guard.on_prepare_for_sleep(sleeping)
+                            elif iface == "org.freedesktop.login1.Manager" and member == "PrepareForShutdown":
+                                if bool(arg0):
+                                    _cancel_numlock_save(mark_shutting_down=True)
+                                    print("[NUMLOCK] PrepareForShutdown(true) ➔ locked saved state against Plymouth/VT LED reset", flush=True)
 
                 # Handle ~/.config/powerdevilrc live edits (GUI Power Management changes)
                 elif cfg_inotify_fd is not None and fd == cfg_inotify_fd:
@@ -3909,8 +4053,12 @@ def main():
                                 break
                             sec, usec, etype, code, value = struct.unpack("qqHHI", data)
                             
+                            # EV_LED (etype 17), code 0 (LED_NUML) — KWin syncs NumLock LED to all keyboards
+                            if etype == 17 and code == 0:
+                                _schedule_numlock_save(bool(value))
+
                             # EV_KEY (etype 1), code 193 (KEY_F23 / Copilot)
-                            if etype == 1 and code == KEY_COPILOT:
+                            elif etype == 1 and code == KEY_COPILOT:
                                 if value == 1:  # PRESS
                                     copilot_is_hold = False
                                 elif value == 2:  # REPEAT (Held down >= 250ms)
@@ -4007,6 +4155,7 @@ def main():
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        _cancel_numlock_save(mark_shutting_down=True)
         cancel_pending_drm_hotplug()
         _cross_load_gov.stop()
         _idle_guard.close()

@@ -17,7 +17,7 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "📦 Installing CLI tools to ~/.local/bin/..."
 mkdir -p "$HOME/.local/bin"
 find "$DIR/bin" -maxdepth 1 -type f -exec cp -v {} "$HOME/.local/bin/" \;
-chmod +x "$HOME"/.local/bin/{lbat,lmode,lhz,lcolor,lstats,lcopilot,legion-profile-osd,test-hotkey,numlock-remember.sh}
+chmod +x "$HOME"/.local/bin/{lbat,lmode,lhz,lcolor,lstats,lcopilot,legion-profile-osd,test-hotkey}
 
 # 2. Deploy default configuration (only if not already present)
 echo "⚙️  Ensuring ~/.config/legion/config.jsonc exists..."
@@ -63,9 +63,12 @@ mkdir -p "$HOME/.config/systemd/user"
 cp -v "$DIR"/systemd/*.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now legion-profile-osd.service
-if command -v kwriteconfig6 >/dev/null 2>&1; then
-    systemctl --user enable --now numlock-save.service
+# Migrate away from legacy shutdown-hook numlock-save.service (now handled live via EV_LED in legion-profile-osd)
+if systemctl --user list-unit-files numlock-save.service >/dev/null 2>&1; then
+    systemctl --user disable --now numlock-save.service >/dev/null 2>&1 || true
 fi
+rm -f "$HOME/.config/systemd/user/numlock-save.service" "$HOME/.local/bin/numlock-remember.sh"
+systemctl --user daemon-reload
 
 # 6. Deploy hardware permissions (requires sudo)
 # Architecture:
