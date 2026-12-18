@@ -184,8 +184,9 @@ To ensure 100% sudo-less operation that persists across reboots without breaking
 ## 4. Operational Directives for Future Agents
 
 1. **Before modifying any hardware script:** Review the respective hardware section in `docs/` and this `AGENTS.md`.
-2. **When adding a new hardware toggle:** Follow the 3-step pattern:
+2. **Display, DPMS, S3 & NumLock Debugging Runbook:** Follow the verified empirical test and audit procedures in [`docs/display-dpms-debugging.md`](../docs/display-dpms-debugging.md) (baseline snapshots, `udevadm` kernel-vs-KWin isolation, `15s` DPMS soak metrics, `24–48h` journal audit, S3 `PrepareForSleep` checkpoints, and OLED `powerdevilrc` guardrails). Avoid forcing multi-minute (`300s`) blackouts during interactive user sessions.
+3. **When adding a new hardware toggle:** Follow the 3-step pattern:
    - Step 1: Grant permissions via `/etc/tmpfiles.d/*.conf` (sysfs) or `/etc/udev/rules.d/` (input devices).
    - Step 2: Implement the CLI script in `~/.local/bin/l<name>`.
    - Step 3: Wire into `legion-profile-osd` if hardware event hooks or OSD banners are required.
-3. **Always preserve documentation integrity:** Any modifications made to scripts, configs, or services must be synchronously documented in this `AGENTS.md`.
+4. **Always preserve documentation integrity:** Any modifications made to scripts, configs, or services must be synchronously documented in this `AGENTS.md`.
