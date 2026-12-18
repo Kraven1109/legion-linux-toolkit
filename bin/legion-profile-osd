@@ -823,7 +823,7 @@ class WaylandIdleDpmsGuard:
         else:
             threading.Thread(target=self._refresh_ext_ddcci_seen, daemon=True).start()
 
-    def _schedule_ddcci_health_check(self, delay: float = 5.5):
+    def _schedule_ddcci_health_check(self, delay: float = 10.0):
         """
         Verifies after wake/reconnect/reprobe that org.kde.ScreenBrightness still exposes an
         external display when a healthy DDC/CI-capable external monitor is active in KWin.
@@ -908,7 +908,7 @@ class WaylandIdleDpmsGuard:
                         "[DISPLAY/IDLE] External display missing from org.kde.ScreenBrightness ➔ restarted plasma-powerdevil (1/1 retry, 600s cooldown)",
                         flush=True,
                     )
-                    self._schedule_ddcci_health_check(delay=5.5)
+                    self._schedule_ddcci_health_check(delay=10.0)
             except Exception as e:
                 print(f"[DISPLAY/IDLE] Failed recovering org.kde.ScreenBrightness: {e}", flush=True)
 
@@ -1212,7 +1212,7 @@ class WaylandIdleDpmsGuard:
                 if stuck_dimmed:
                     self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
                 if has_active_ext:
-                    self._schedule_ddcci_health_check(delay=5.5)
+                    self._schedule_ddcci_health_check(delay=10.0)
                 if self._dimmed_saved and not self.is_dim_idle and not self.is_sleeping_or_idle and not self.is_reprobing:
                     threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
@@ -1382,7 +1382,7 @@ class WaylandIdleDpmsGuard:
                 f"[DISPLAY/IDLE] Dimming active ({detail}) and external ScreenBrightness empty ➔ deferring to circuit-broken DDC/CI check",
                 flush=True,
             )
-            self._schedule_ddcci_health_check(delay=5.5)
+            self._schedule_ddcci_health_check(delay=10.0)
         return False
 
     def _check_vga_fallback_for_output(self, oid):
@@ -1569,7 +1569,7 @@ class WaylandIdleDpmsGuard:
                 if stuck_dimmed:
                     self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
                 if kwin_modes:
-                    self._schedule_ddcci_health_check(delay=5.5)
+                    self._schedule_ddcci_health_check(delay=10.0)
                 if self._dimmed_saved and not self.is_dim_idle:
                     threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
@@ -1684,7 +1684,7 @@ class WaylandIdleDpmsGuard:
                         if stuck_dimmed:
                             self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
                         if kwin_modes:
-                            self._schedule_ddcci_health_check(delay=5.5)
+                            self._schedule_ddcci_health_check(delay=10.0)
                     if self._dimmed_saved and not self.is_dim_idle and not self.is_sleeping_or_idle and not self.is_reprobing:
                         threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
