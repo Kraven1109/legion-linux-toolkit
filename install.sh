@@ -95,6 +95,13 @@ if [[ -d "$DIR/udev" ]]; then
     sudo udevadm trigger --subsystem-match=drm
 fi
 
+# Grant i2c group membership so PowerDevil (libddcutil) retains /dev/i2c-* access across S3 suspend
+if getent group i2c >/dev/null 2>&1 && ! id -nG "$USER" | tr ' ' '\n' | grep -qx 'i2c'; then
+    echo "💡 Adding $USER to 'i2c' group for reliable DDC/CI brightness across S3 suspend..."
+    sudo usermod -aG i2c "$USER"
+    echo "   Note: Group membership applies on next login/reboot."
+fi
+
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "✅ Installation Complete! All Legion features are active:"
 echo "   - lbat         : Battery Conservation (~80% cap / 100% full)"

@@ -619,8 +619,14 @@ class WaylandIdleDpmsGuard:
         self._oid_to_name = {}      # {wl_output_id: connector_name (e.g. 'DP-1')}
         self._oid_to_width = {}     # {wl_output_id: active_width_px}
         self._oid_to_did = {}       # {wl_output_id: dpms_obj_id}
+        self._dynamic_ext_oids = set()  # wl_output IDs bound dynamically after initial handshake
         self._dpms_modes = {}       # {dpms_obj_id: mode_int} (0=On, 1=Standby, 2=Suspend, 3=Off)
         self._dimmed_saved = {}     # {label: orig_brightness}
+        self._saw_ext_ddcci = False
+        self._ddcci_rebind_attempted = False
+        self._ddcci_cb_logged = False
+        self._last_ddcci_restart_ts = 0.0
+        self._ddcci_cb_cooldown_sec = 600.0
         self._pinned_connectors = set()    # {/sys/class/drm/.../status}
         self._pinned_state = {}            # {connector_name: (pre_sleep_wl_width, had_edid_bool)}
         self._reprobing_connectors = set() # {connector_name} currently undergoing off->detect
@@ -641,6 +647,7 @@ class WaylandIdleDpmsGuard:
         self._s3_dpms_wake_timer = None
         self._dpms_on_failsafe_timer = None
         self._post_pd_restore_timer = None
+        self._ddcci_check_timer = None
         self._lock = threading.Lock()
         self._restore_lock = threading.Lock()
 
@@ -708,7 +715,7 @@ class WaylandIdleDpmsGuard:
         self.next_id += 1
         return oid
 
-    def _bind_wl_output(self, global_name, ver):
+    def _bind_wl_output(self, global_name, ver, dynamic: bool = False):
         if global_name in self._wl_outputs:
             return
         oid = self._alloc_id()
@@ -719,6 +726,8 @@ class WaylandIdleDpmsGuard:
             self._send(self.dpms_mgr_id, 0, struct.pack("<II", did, oid))  # org_kde_kwin_dpms_manager.get
             self._oid_to_did[oid] = did
         self._wl_outputs[global_name] = (oid, did)
+        if dynamic:
+            self._dynamic_ext_oids.add(oid)
 
     def _unbind_wl_output(self, global_name):
         entry = self._wl_outputs.pop(global_name, None)
@@ -728,6 +737,7 @@ class WaylandIdleDpmsGuard:
         self._oid_to_name.pop(oid, None)
         self._oid_to_width.pop(oid, None)
         self._oid_to_did.pop(oid, None)
+        self._dynamic_ext_oids.discard(oid)
         if did is not None:
             self._dpms_modes.pop(did, None)
         try:
@@ -784,6 +794,129 @@ class WaylandIdleDpmsGuard:
             except Exception:
                 pass
             self._post_pd_restore_timer = None
+
+    def _cancel_ddcci_check_timer(self):
+        if self._ddcci_check_timer:
+            try:
+                self._ddcci_check_timer.cancel()
+            except Exception:
+                pass
+            self._ddcci_check_timer = None
+
+    def _refresh_ext_ddcci_seen(self) -> list:
+        ext_displays = _get_external_screen_brightness_displays()
+        if ext_displays:
+            with self._lock:
+                self._saw_ext_ddcci = True
+                self._ddcci_rebind_attempted = False
+                self._ddcci_cb_logged = False
+        return ext_displays
+
+    def on_screen_brightness_display_added(self, target_dbus_name: str = ""):
+        self._cancel_ddcci_check_timer()
+        if self._dimmed_saved and not self.is_dim_idle and not self.is_sleeping_or_idle and not self.is_reprobing:
+            threading.Thread(
+                target=self.restore_external_dim,
+                args=(target_dbus_name,),
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(target=self._refresh_ext_ddcci_seen, daemon=True).start()
+
+    def _schedule_ddcci_health_check(self, delay: float = 5.5):
+        """
+        Verifies after wake/reconnect/reprobe that org.kde.ScreenBrightness still exposes an
+        external display when a healthy DDC/CI-capable external monitor is active in KWin.
+        Guarded by a strict circuit breaker (max 1 retry, >=10 min cooldown) on PowerDevil restarts.
+        """
+        if self.is_dim_idle or self.is_sleeping_or_idle or self._in_s3_sleep or self.is_reprobing:
+            return
+        with self._lock:
+            if not (self._saw_ext_ddcci or self._dimmed_saved):
+                return
+
+        def _check():
+            self._ddcci_check_timer = None
+            if (
+                self.is_dim_idle
+                or self.is_sleeping_or_idle
+                or self._in_s3_sleep
+                or self.is_reprobing
+                or self.in_s3_resume_window
+                or is_session_locked()
+            ):
+                return
+            ext_modes, _ = self._query_kwin_outputs_snapshot()
+            has_healthy_ext = False
+            for cname, (cur_w, _max_w) in ext_modes.items():
+                if cur_w <= 0:
+                    continue
+                sp, edid_len, _ = self._read_sysfs_connector_health(cname)
+                if sp and edid_len >= 128:
+                    has_healthy_ext = True
+                    break
+            if not has_healthy_ext:
+                return
+            if self._refresh_ext_ddcci_seen():
+                return
+            now = time.monotonic()
+            with self._lock:
+                should_check = self._saw_ext_ddcci or bool(self._dimmed_saved)
+                already_attempted = self._ddcci_rebind_attempted
+                last_restart = self._last_ddcci_restart_ts
+                cooldown = self._ddcci_cb_cooldown_sec
+                cb_logged = self._ddcci_cb_logged
+            if not should_check:
+                return
+            elapsed = now - last_restart if last_restart > 0.0 else cooldown + 1.0
+            if already_attempted or elapsed < cooldown:
+                # Circuit breaker open: max 1 retry per episode and >= 600s cooldown.
+                rem = max(0, int(cooldown - elapsed))
+                if already_attempted:
+                    with self._lock:
+                        self._saw_ext_ddcci = False
+                        self._ddcci_rebind_attempted = False
+                        self._ddcci_cb_logged = True
+                    print(
+                        f"[DISPLAY/IDLE] Circuit breaker open (retry already failed to restore ScreenBrightness; "
+                        f"cooldown={rem}s) ➔ skipping plasma-powerdevil restart",
+                        flush=True,
+                    )
+                elif not cb_logged:
+                    with self._lock:
+                        self._ddcci_cb_logged = True
+                    print(
+                        f"[DISPLAY/IDLE] Circuit breaker open (cooldown {rem}s remaining) ➔ "
+                        f"skipping plasma-powerdevil restart while external display missing from ScreenBrightness",
+                        flush=True,
+                    )
+                return
+            with self._lock:
+                self._last_ddcci_restart_ts = now
+                self._ddcci_rebind_attempted = True
+                self._ddcci_cb_logged = False
+            ensure_gui_environment()
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "restart", "plasma-powerdevil.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                )
+                if res.returncode == 0:
+                    print(
+                        "[DISPLAY/IDLE] External display missing from org.kde.ScreenBrightness ➔ restarted plasma-powerdevil (1/1 retry, 600s cooldown)",
+                        flush=True,
+                    )
+                    self._schedule_ddcci_health_check(delay=5.5)
+            except Exception as e:
+                print(f"[DISPLAY/IDLE] Failed recovering org.kde.ScreenBrightness: {e}", flush=True)
+
+        self._cancel_ddcci_check_timer()
+        t = threading.Timer(delay, _check)
+        t.daemon = True
+        self._ddcci_check_timer = t
+        t.start()
 
     def _arm_dpms_on_failsafe(self):
         """
@@ -1005,19 +1138,53 @@ class WaylandIdleDpmsGuard:
                 return
             self._pinned_state.pop(name, None)
             self._reprobing_connectors.add(name)
-            self._wake_guard_until = time.monotonic() + 10.0
+            self._wake_guard_until = time.monotonic() + 18.0
             if self._pre_sleep_external_only is None:
                 cur_ext_only, cur_edps = self._detect_external_only_topology()
                 if cur_ext_only:
                     self._pre_sleep_external_only = True
                     self._pre_sleep_edp_names = cur_edps
             preserve_ext_only = bool(self._pre_sleep_external_only)
+            edp_targets = list(self._pre_sleep_edp_names)
             if preserve_ext_only:
-                self._topology_guard_until = max(self._topology_guard_until, time.monotonic() + 10.0)
+                self._topology_guard_until = max(self._topology_guard_until, time.monotonic() + 18.0)
 
         def _do_reprobe():
             try:
                 print(f"[DISPLAY/IDLE] {name} woke in fallback state ({reason}) ➔ forcing EDID reprobe", flush=True)
+                # Keep KWin from ever hitting 0 active outputs (PlaceholderOutput 512x384 window shrink)
+                # by waking the internal eDP panel BEFORE tearing down the sole external output.
+                if preserve_ext_only:
+                    targets = edp_targets or self._detect_external_only_topology()[1]
+                    if targets:
+                        ensure_gui_environment()
+                        try:
+                            subprocess.run(
+                                ["kscreen-doctor"] + [f"output.{e}.enable" for e in targets],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                            )
+                            deadline = time.monotonic() + 0.8
+                            while time.monotonic() < deadline:
+                                enabled_now = False
+                                for e in targets:
+                                    for ep in glob.glob(f"/sys/class/drm/card*-{e}/enabled"):
+                                        try:
+                                            with open(ep, "r") as ef:
+                                                if ef.read().strip().lower() == "enabled":
+                                                    enabled_now = True
+                                                    break
+                                        except Exception:
+                                            pass
+                                    if enabled_now:
+                                        break
+                                if enabled_now:
+                                    break
+                                time.sleep(0.05)
+                            time.sleep(0.15)
+                        except Exception:
+                            pass
                 with open(status_path, "w") as f:
                     f.write("off")
                 # 0.6s ensures KWin tears down any stale no-EDID output UUID before re-detecting the real EDID
@@ -1033,11 +1200,19 @@ class WaylandIdleDpmsGuard:
             def _post_reprobe_finish():
                 with self._lock:
                     self._reprobing_connectors.discard(name)
+                ext_modes, enabled_edps = self._query_kwin_outputs_snapshot()
+                has_active_ext = any(w > 0 for w, _ in ext_modes.values())
                 if preserve_ext_only:
-                    self._maybe_restore_external_only_topology(allow_clear=True)
+                    self._maybe_restore_external_only_topology(
+                        ext_modes=ext_modes,
+                        enabled_edps=enabled_edps,
+                        allow_clear=has_active_ext,
+                    )
                 _, stuck_dimmed = self._query_kwin_output_health()
                 if stuck_dimmed:
                     self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
+                if has_active_ext:
+                    self._schedule_ddcci_health_check(delay=5.5)
                 if self._dimmed_saved and not self.is_dim_idle and not self.is_sleeping_or_idle and not self.is_reprobing:
                     threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
@@ -1172,8 +1347,11 @@ class WaylandIdleDpmsGuard:
 
     def _clear_stuck_kwin_dimming_if_needed(self, stuck_dimmed: dict) -> bool:
         """
-        Clears KWin's stuck post-wake idle dimming factor (e.g. 'dimming to 30%') by restarting
-        plasma-powerdevil.service once when the user is awake and not idle-dimmed.
+        Handles low/dimmed brightness reported after wake WITHOUT restarting plasma-powerdevil:
+          - If displays remain registered on org.kde.ScreenBrightness, restores brightness
+            directly via DBus (and never bounces PowerDevil).
+          - If external displays genuinely disappeared from ScreenBrightness, delegates to
+            _schedule_ddcci_health_check() which enforces a strict 600s circuit breaker.
         """
         if not stuck_dimmed or self.is_dim_idle or self.is_sleeping_or_idle or self._in_s3_sleep or self.is_reprobing:
             return False
@@ -1183,22 +1361,28 @@ class WaylandIdleDpmsGuard:
                 return False
             self._last_dim_reset_ts = now
         detail = ", ".join(f"{k}={v}%" for k, v in sorted(stuck_dimmed.items()))
-        ensure_gui_environment()
-        try:
-            res = subprocess.run(
-                ["systemctl", "--user", "restart", "plasma-powerdevil.service"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
+        ext_displays = self._refresh_ext_ddcci_seen()
+        if ext_displays:
+            if self._dimmed_saved:
+                threading.Thread(target=self.restore_external_dim, daemon=True).start()
+            else:
+                qdbus_bin = shutil.which("qdbus6")
+                if qdbus_bin:
+                    ensure_gui_environment()
+                    for obj_name, _lbl, br, _mx in ext_displays:
+                        _set_screen_brightness_silent(obj_name, br)
+            print(
+                f"[DISPLAY/IDLE] Dimming active ({detail}) while ScreenBrightness present ➔ restored via DBus (no PowerDevil restart)",
+                flush=True,
             )
-            if res.returncode == 0:
-                print(
-                    f"[DISPLAY/IDLE] Detected stuck KWin dimming after wake ({detail}) ➔ restarted plasma-powerdevil",
-                    flush=True,
-                )
-                return True
-        except Exception as e:
-            print(f"[DISPLAY/IDLE] Failed clearing stuck KWin dimming ({detail}): {e}", flush=True)
+            return True
+        has_ext_dimmed = any(not k.startswith("eDP") for k in stuck_dimmed)
+        if has_ext_dimmed:
+            print(
+                f"[DISPLAY/IDLE] Dimming active ({detail}) and external ScreenBrightness empty ➔ deferring to circuit-broken DDC/CI check",
+                flush=True,
+            )
+            self._schedule_ddcci_health_check(delay=5.5)
         return False
 
     def _check_vga_fallback_for_output(self, oid):
@@ -1350,7 +1534,8 @@ class WaylandIdleDpmsGuard:
             armed = (self._pre_sleep_external_only is True) and (time.monotonic() < self._topology_guard_until)
             has_pinned = bool(self._pinned_state)
             has_dim = bool(self._dimmed_saved)
-        if not (armed or has_pinned or has_dim) or self.is_sleeping_or_idle or self._in_s3_sleep:
+            has_ddcci_watch = self._saw_ext_ddcci
+        if not (armed or has_pinned or has_dim or has_ddcci_watch) or self.is_sleeping_or_idle or self._in_s3_sleep:
             return
 
         def _post_reconnect():
@@ -1360,6 +1545,7 @@ class WaylandIdleDpmsGuard:
             no_edid_conns, stuck_dimmed = self._query_kwin_output_health()
             with self._lock:
                 pinned_names = set(self._pinned_state.keys())
+                still_armed = (self._pre_sleep_external_only is True) and (time.monotonic() < self._topology_guard_until)
             for cname in sorted(pinned_names | set(kwin_modes.keys())):
                 oid_w = next(
                     (self._oid_to_width.get(o, 0) for o, n in list(self._oid_to_name.items()) if n == cname),
@@ -1374,14 +1560,16 @@ class WaylandIdleDpmsGuard:
                     allow_clear=True,
                 )
             if not self.is_reprobing:
-                if armed:
+                if still_armed:
                     self._maybe_restore_external_only_topology(
                         ext_modes=kwin_modes,
                         enabled_edps=enabled_edps,
-                        allow_clear=True,
+                        allow_clear=any(w > 0 for w, _ in kwin_modes.values()),
                     )
                 if stuck_dimmed:
                     self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
+                if kwin_modes:
+                    self._schedule_ddcci_health_check(delay=5.5)
                 if self._dimmed_saved and not self.is_dim_idle:
                     threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
@@ -1407,6 +1595,7 @@ class WaylandIdleDpmsGuard:
             self._cancel_s3_dpms_wake_timer()
             self._cancel_dpms_on_failsafe_timer()
             self._cancel_post_pd_restore_timer()
+            self._cancel_ddcci_check_timer()
             self._capture_pre_sleep_state(force=False)
             released = self._set_external_drm_status_pin(False, reason="S3 suspend")
             ext_only = self._pre_sleep_external_only
@@ -1494,6 +1683,8 @@ class WaylandIdleDpmsGuard:
                         )
                         if stuck_dimmed:
                             self._clear_stuck_kwin_dimming_if_needed(stuck_dimmed)
+                        if kwin_modes:
+                            self._schedule_ddcci_health_check(delay=5.5)
                     if self._dimmed_saved and not self.is_dim_idle and not self.is_sleeping_or_idle and not self.is_reprobing:
                         threading.Thread(target=self.restore_external_dim, daemon=True).start()
 
@@ -1515,6 +1706,7 @@ class WaylandIdleDpmsGuard:
             self._cancel_wake_verify_timer()
             self._cancel_dpms_on_failsafe_timer()
             self._cancel_post_pd_restore_timer()
+            self._cancel_ddcci_check_timer()
             self.dpms_all_off = True
             print("[DISPLAY/DPMS] KWin DPMS Off detected ➔ pinning external DRM connectors", flush=True)
             self._set_external_drm_status_pin(True)
@@ -1559,6 +1751,7 @@ class WaylandIdleDpmsGuard:
             self._oid_to_name.clear()
             self._oid_to_width.clear()
             self._oid_to_did.clear()
+            self._dynamic_ext_oids.clear()
             self._dpms_modes.clear()
             self.dpms_all_off = False
             self._send(1, 1, struct.pack("<I", 2))  # wl_display.get_registry(2)
@@ -1613,6 +1806,9 @@ class WaylandIdleDpmsGuard:
 
             s.setblocking(False)
             self.configure_timeouts(force=True)
+            t_seed = threading.Timer(2.0, self._refresh_ext_ddcci_seen)
+            t_seed.daemon = True
+            t_seed.start()
             print(
                 f"[DISPLAY/IDLE] Hooked Wayland ext_idle_notifier_v1 (dim={self.dim_sec}s, off={self.off_sec}s)"
                 + (" + org_kde_kwin_dpms" if dpms_hooked else ""),
@@ -1634,6 +1830,7 @@ class WaylandIdleDpmsGuard:
         self._cancel_s3_dpms_wake_timer()
         self._cancel_dpms_on_failsafe_timer()
         self._cancel_post_pd_restore_timer()
+        self._cancel_ddcci_check_timer()
         self._set_external_drm_status_pin(False)
         if self.sock:
             try:
@@ -1656,6 +1853,7 @@ class WaylandIdleDpmsGuard:
         self._oid_to_name.clear()
         self._oid_to_width.clear()
         self._oid_to_did.clear()
+        self._dynamic_ext_oids.clear()
         self._dpms_modes.clear()
         self._reprobing_connectors.clear()
 
@@ -1746,7 +1944,7 @@ class WaylandIdleDpmsGuard:
             return
         if not check_external_displays_connected():
             return
-        ext_displays = _get_external_screen_brightness_displays()
+        ext_displays = self._refresh_ext_ddcci_seen()
         if not ext_displays:
             return
         with self._lock:
@@ -1776,7 +1974,7 @@ class WaylandIdleDpmsGuard:
                     return
                 saved = dict(self._dimmed_saved)
 
-            ext_displays = _get_external_screen_brightness_displays()
+            ext_displays = self._refresh_ext_ddcci_seen()
             if not ext_displays:
                 return
             restored_labels = []
@@ -1795,7 +1993,7 @@ class WaylandIdleDpmsGuard:
                         time.sleep(0.35)
                         if self.is_reprobing:
                             return
-                        chk_list = _get_external_screen_brightness_displays()
+                        chk_list = self._refresh_ext_ddcci_seen()
                         chk = next((d for d in chk_list if d[0] == obj_name), None)
                         if chk is not None and abs(chk[2] - orig_br) <= 100:
                             print(f"[DISPLAY/IDLE] Restored external {obj_name} ({label}) brightness ➔ {orig_br}", flush=True)
@@ -1874,7 +2072,7 @@ class WaylandIdleDpmsGuard:
                     ver_off = 8 + ((slen + 3) & ~3)
                     if iface == "wl_output" and len(payload) >= ver_off + 4:
                         ver = struct.unpack("<I", payload[ver_off:ver_off + 4])[0]
-                        self._bind_wl_output(name, ver)
+                        self._bind_wl_output(name, ver, dynamic=True)
                 elif opcode == 1 and len(payload) >= 4:
                     name = struct.unpack("<I", payload[:4])[0]
                     self._unbind_wl_output(name)
@@ -1890,6 +2088,12 @@ class WaylandIdleDpmsGuard:
                         cname = payload[4:4 + slen - 1].decode("utf-8", "ignore")
                         self._oid_to_name[obj_id] = cname
                 elif opcode == 2:  # wl_output.done
+                    cname = self._oid_to_name.get(obj_id, "")
+                    width = self._oid_to_width.get(obj_id, 0)
+                    if obj_id in self._dynamic_ext_oids and cname and width > 0:
+                        self._dynamic_ext_oids.discard(obj_id)
+                        if not cname.startswith("eDP"):
+                            self.on_external_reconnected()
                     self._check_vga_fallback_for_output(obj_id)
             elif obj_id in self._dpms_modes or any(did == obj_id for _, did in self._wl_outputs.values()):
                 # org_kde_kwin_dpms events: 0=supported(u32), 1=mode(u32), 2=done()
@@ -3934,12 +4138,7 @@ def main():
                     else:
                         for iface, member, arg0 in sigs:
                             if iface == "org.kde.ScreenBrightness" and member == "DisplayAdded":
-                                if _idle_guard._dimmed_saved and not _idle_guard.is_dim_idle and not _idle_guard.is_sleeping_or_idle and not _idle_guard.is_reprobing:
-                                    threading.Thread(
-                                        target=_idle_guard.restore_external_dim,
-                                        args=(arg0,),
-                                        daemon=True,
-                                    ).start()
+                                _idle_guard.on_screen_brightness_display_added(arg0)
                             elif iface == "org.freedesktop.DBus" and member == "NameOwnerChanged":
                                 if isinstance(arg0, tuple) and len(arg0) == 3 and arg0[0] == "org.kde.ScreenBrightness" and arg0[2]:
                                     _idle_guard.schedule_post_powerdevil_restore()
