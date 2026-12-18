@@ -2436,8 +2436,7 @@ _tgp_guard_lock = threading.Lock()
 _tgp_guard_in_flight = False
 _tgp_guard_last_recovery_ts = 0.0
 
-# --- Live Event-Driven NumLock Persistence (Zero Shutdown/Plymouth Race) ---
-_NUMLOCK_EVIOCGLED = 0x80084519
+# --- Live Event-Driven NumLock Persistence (Zero Shutdown/Plymouth/Wake Race) ---
 _numlock_lock = threading.Lock()
 _numlock_timer = None
 _numlock_shutting_down = False
@@ -2480,16 +2479,6 @@ def _is_graphical_session_active() -> bool:
         return False
 
 
-def _read_kbd_numlock_led(fd: int):
-    """Reads live LED_NUML state from an open evdev fd via EVIOCGLED."""
-    try:
-        buf = bytearray(8)
-        fcntl.ioctl(fd, _NUMLOCK_EVIOCGLED, buf)
-        return bool(struct.unpack("<Q", buf)[0] & 1)
-    except Exception:
-        return None
-
-
 def _cancel_numlock_save(mark_shutting_down: bool = False) -> None:
     global _numlock_timer, _numlock_shutting_down
     with _numlock_lock:
@@ -2503,12 +2492,26 @@ def _cancel_numlock_save(mark_shutting_down: bool = False) -> None:
             _numlock_timer = None
 
 
+def _is_numlock_transient_window() -> bool:
+    """
+    Returns True while sleep, S3 resume, recent DPMS wake (<4s), or the lockscreen
+    is active so hardware/KWin LED re-syncs never overwrite kcminputrc.
+    """
+    if _idle_guard.is_sleeping_or_idle or _idle_guard._in_s3_sleep or _idle_guard.in_s3_resume_window:
+        return True
+    if _idle_guard._last_wake_ts > 0.0 and (time.monotonic() - _idle_guard._last_wake_ts < 4.0):
+        return True
+    if is_session_locked():
+        return True
+    return False
+
+
 def _write_numlock_kcminputrc(led_on: bool, source: str = "LED") -> None:
     global _numlock_last_saved
     with _numlock_lock:
         if _numlock_shutting_down:
             return
-    if not _is_graphical_session_active():
+    if _is_numlock_transient_window() or not _is_graphical_session_active():
         return
     kw = shutil.which("kwriteconfig6")
     if not kw:
@@ -2551,6 +2554,8 @@ def _schedule_numlock_save(led_on: bool) -> None:
     are caught by PrepareForShutdown or session-inactive checks before touching disk.
     """
     global _numlock_timer
+    if _is_numlock_transient_window():
+        return
     with _numlock_lock:
         if _numlock_shutting_down:
             return
@@ -3762,13 +3767,12 @@ def main():
             pass
 
     # 3. Register ITE Keyboard node for Copilot Key & live NumLock LED persistence
+    # Do not write kcminputrc at startup: KWin applies saved NumLock asynchronously on login
+    # and reading a cold hardware LED would clobber NumLock=0 before KWin enables it.
     kbd_fd, kbd_path = find_keyboard_fd()
     if kbd_fd:
         poller.register(kbd_fd, select.POLLIN | select.POLLERR)
         print(f"[INIT] Successfully hooked keyboard on {kbd_path}", flush=True)
-        init_numl = _read_kbd_numlock_led(kbd_fd)
-        if init_numl is not None:
-            _write_numlock_kcminputrc(init_numl, source="INIT")
     else:
         print("[INIT] Notice: ITE Keyboard node not accessible without read permissions.", flush=True)
 
