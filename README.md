@@ -1,13 +1,13 @@
 # Lenovo Legion Linux Toolkit
 
-Native, zero-overhead hardware control suite and event-driven OSD daemon for the **Lenovo Legion Pro 7 (16IAX10H)** running **CachyOS / Arch Linux (Kernel 7.2+, KDE Plasma 6 Wayland)**.
+Native, zero-overhead hardware control suite and event-driven OSD daemon for the **Lenovo Legion Pro 7 (16IAX10H)** running **CachyOS / Arch Linux (Kernel 7.4+, KDE Plasma 6 Wayland)**.
 
 ---
 
 ## 🌟 Highlights
 
 * **100% Native & Minimalist:** Zero third-party bloat (no OpenRGB, no proprietary daemons). Uses in-kernel platform drivers, sysfs, and native Wayland compositor interfaces.
-* **Unified Sudo-less Access:** All hardware nodes (`conservation_mode`, `platform_profile`, and hotkey event nodes) are permission-managed via `/etc/tmpfiles.d/` (`0666`), enabling seamless daily workflows without typing `sudo`.
+* **Unified Sudo-less Access:** All hardware nodes (`BAT0/charge_types` / legacy `conservation_mode`, `platform_profile`, and hotkey event nodes) are permission-managed via `/etc/tmpfiles.d/` (`0666`) and `/etc/udev/rules.d/`, enabling seamless daily workflows without typing `sudo`.
 * **Zero-Overhead Event Daemon (0% CPU):** Background watcher (`legion-profile-osd`) blocks in the Linux kernel wait-queue using `select.poll()`. It sleeps indefinitely and only wakes up when triggered by hardware events (`sysfs_notify()` or `KEY_REFRESH_RATE_TOGGLE`).
 * **Physical Hotkey Parity:**
   * **<kbd>Fn</kbd> + <kbd>Q</kbd>:** Standard 3-mode loop (Quiet ➔ Balanced ➔ Performance) + Power button LED synchronization + OSD pop-up.
@@ -22,7 +22,7 @@ Native, zero-overhead hardware control suite and event-driven OSD daemon for the
 | Command | Purpose | Options / Modes |
 | :--- | :--- | :--- |
 | **`lstats`** | Hardware & Platform Telemetry CLI | `lstats` (2×2 TUI dashboard), `-w` (Interactive live TUI), `-j` (JSON), `-s` (Short) |
-| **`lbat`** | Battery Conservation Mode | `status`, `on` (~80% cap), `off` (100% full), `toggle` |
+| **`lbat`** | Battery Conservation Mode | `status`, `on` (`Long_Life`, ~80% cap), `off` (`Standard`, 100%), `toggle` (reports `Fast` if active) |
 | **`lmode`** | Power & Thermal Manager | `status`, `next` (Fn+Q loop), `quiet`, `balanced`, `perf`, `extreme`, `fix` |
 | **`lhz`** | Display Refresh Rate & Recovery | `status`, `toggle` (eDP 240/60Hz or external Hz cycle), `240`, `60`, `fix` |
 | **`lcolor`** | Display Color Profile Manager | `status`, `cycle` (Fn+L), `set <name>`, `list` |
@@ -39,7 +39,7 @@ Native, zero-overhead hardware control suite and event-driven OSD daemon for the
 * **dGPU (NVIDIA RTX 30/40/50 Series):** Native NVML via `ctypes` querying temperature, live wattage vs. active TGP (`150W` / `175W`), VRAM used/total/free GiB, GPU utilization %, graphics clock, and automatic **PCIe D3cold Sleep (`0.0 W`)** detection without waking suspended GPUs.
 * **iGPU (Intel i915/xe & AMD Radeon):** Direct kernel PMU engine busyness via `perf_event_open()` (`rcs0` Render/3D, `ccs0` Compute, `vcs0` Video, `bcs0` Copy) scaled by actual/max GT frequency (`MHz`), plus live **RAPL PP1 power draw (W)**.
 * **Cooling Fans (Triple & Dual Fan Topologies):** Native `lenovo_wmi_other` readings for CPU Fan (max 5200 RPM), GPU Fan (max 5400 RPM), and Hyperchamber Aux Fan (max 6500 RPM, automatically hidden on dual-fan laptops).
-* **Memory & Per-Drive NVMe Storage:** DDR5 SPD thermal sensors (`spd5118`) paired with live **SMBIOS Type 17** bus speed and DIMM topology (e.g., `DDR5-6400 (2x32GB Micron)`), plus individual NVMe SSD telemetry (`SSD1`, `SSD2`) reporting model, capacity, and active PCIe link generation/width (`Gen4 x4`, `Gen5 x4`).
+* **Memory & Per-Drive NVMe Storage:** DDR5 SPD thermal sensors (`hwmon/spd5118`, or read-only `SMBus I801` `i2c-dev` `MR49`/`MR50` on Linux 7.4+ when BIOS sets `SPD Write Disable`, with explicit `spd_source`/`spd_error` in JSON) paired with live **SMBIOS Type 17** bus speed and DIMM topology (e.g., `DDR5-6400 (2x32GB Micron)`), plus individual NVMe SSD telemetry (`SSD1`, `SSD2`) reporting model, capacity, and active PCIe link generation/width (`Gen4 x4`, `Gen5 x4`).
 * **Power & Battery:** Battery charge %, AC/Battery source, health %, cycle count, voltage, and Conservation Mode (~80% cap vs. 100%).
 * **Displays, Color Calibration & GPU MUX Routing:** Multi-monitor EDID parser, column-aligned resolution/scale/refresh rate, active factory ICC color profile (`sRGB`, `Display P3`, `DCI-P3`, `Adobe RGB`, `Rec.709`, `Native`), and per-connector hardware **GPU MUX routing** (`DP-3 ➔ dGPU`, `eDP-1 ➔ iGPU`).
 

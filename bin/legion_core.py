@@ -16,6 +16,8 @@ import sys
 import glob
 import json
 import time
+import errno
+import fcntl
 import struct
 import shutil
 import ctypes
@@ -31,6 +33,7 @@ PLATFORM_PROFILE_NODE = "/sys/firmware/acpi/platform_profile"
 PLATFORM_PROFILE_CHOICES_NODE = "/sys/firmware/acpi/platform_profile_choices"
 CONSERVATION_MODE_NODE = "/sys/devices/pci0000:00/0000:00:1f.0/PNP0C09:00/VPC2004:00/conservation_mode"
 BATTERY_DIR = "/sys/class/power_supply/BAT0"
+BATTERY_CHARGE_TYPES_NODE = os.path.join(BATTERY_DIR, "charge_types")
 RAPL_ENERGY_NODE = "/sys/class/powercap/intel-rapl:0/energy_uj"
 RAPL_MMIO_DIR = "/sys/devices/virtual/powercap/intel-rapl-mmio/intel-rapl-mmio:0"
 RAPL_MMIO_PL1_NODE = os.path.join(RAPL_MMIO_DIR, "constraint_0_power_limit_uw")
@@ -605,24 +608,95 @@ def get_active_display() -> Tuple[str, str]:
     return info["output_name"], info["icc_profile_path"]
 
 
-def get_conservation_mode() -> Tuple[bool, str]:
+def parse_charge_type(raw: str) -> Tuple[Optional[str], List[str]]:
     """
-    Reads battery conservation mode node.
-    Returns (is_active, node_path).
+    Parses Linux power_supply charge_types sysfs value (e.g. 'Fast Standard [Long_Life]').
+    Returns (active_type, available_choices).
     """
+    active: Optional[str] = None
+    choices: List[str] = []
+    for tok in raw.split():
+        if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
+            name = tok[1:-1]
+            active = name
+            choices.append(name)
+        else:
+            choices.append(tok)
+    return active, choices
+
+
+def _resolve_conservation_node() -> Tuple[str, str]:
+    """
+    Returns (node_path, kind) where kind is 'charge_types' (modern Linux power_supply ABI)
+    or 'legacy' (deprecated ideapad_acpi conservation_mode, used only when charge_types is absent).
+    """
+    if os.path.isfile(BATTERY_CHARGE_TYPES_NODE):
+        return BATTERY_CHARGE_TYPES_NODE, "charge_types"
     node = CONSERVATION_MODE_NODE
     if not os.path.isfile(node):
         matches = glob.glob("/sys/devices/**/conservation_mode", recursive=True)
         if matches:
             node = matches[0]
+    return node, "legacy"
 
+
+def get_conservation_mode() -> Tuple[bool, str]:
+    """
+    Reads battery conservation mode state.
+    Uses BAT0/charge_types ('Long_Life' vs 'Standard'/'Fast') exclusively when available
+    to avoid deprecated ideapad_acpi conservation_mode warnings on Linux 7.x+.
+    Returns (is_active, node_path).
+    """
+    node, kind = _resolve_conservation_node()
     if os.path.isfile(node):
         try:
             with open(node, "r") as f:
-                return f.read().strip() == "1", node
-        except Exception:
+                raw = f.read().strip()
+            if kind == "charge_types":
+                active, _ = parse_charge_type(raw)
+                return active == "Long_Life", node
+            return raw == "1", node
+        except OSError:
             pass
     return False, node
+
+
+def set_conservation_mode(enable: bool) -> Tuple[bool, str]:
+    """
+    Sets battery conservation mode and verifies sysfs read-back.
+    Returns (success, message).
+    """
+    node, kind = _resolve_conservation_node()
+    if not os.path.isfile(node):
+        return False, f"Battery charge node not found: {node}"
+    if not os.access(node, os.W_OK):
+        return False, f"Node not writable: {node}"
+
+    try:
+        if kind == "charge_types":
+            with open(node, "r") as f:
+                _, choices = parse_charge_type(f.read().strip())
+            target = "Long_Life" if enable else "Standard"
+            if target not in choices:
+                return False, f"Unsupported charge_type '{target}' (choices: {' '.join(choices)})"
+            with open(node, "w") as f:
+                f.write(target)
+            with open(node, "r") as f:
+                actual, _ = parse_charge_type(f.read().strip())
+            if actual != target:
+                return False, f"Read-back mismatch: expected {target}, got {actual}"
+            return True, "Conservation 80% ON" if enable else "Full Charge 100% ON"
+
+        target = "1" if enable else "0"
+        with open(node, "w") as f:
+            f.write(target)
+        with open(node, "r") as f:
+            actual = f.read().strip()
+        if actual != target:
+            return False, f"Read-back mismatch: expected {target}, got {actual}"
+        return True, "Conservation 80% ON" if enable else "Full Charge 100% ON"
+    except OSError as exc:
+        return False, f"Write failed: {exc.strerror or exc}"
 
 
 def get_platform_profile() -> Dict[str, Any]:
@@ -1365,25 +1439,213 @@ def get_cooling_fans() -> Dict[str, Any]:
     return res
 
 
-def get_spd_ram_temps(ttl: float = 0.0) -> List[float]:
-    """Reads DDR5 SPD thermal sensors (spd5118) in degrees Celsius (with optional TTL cache to reduce SMBus I2C traffic)."""
-    global _CACHED_SPD_TEMPS, _CACHED_SPD_TIME
-    now = time.monotonic()
-    if ttl > 0.0 and _CACHED_SPD_TEMPS is not None and (now - _CACHED_SPD_TIME) < ttl:
-        return _CACHED_SPD_TEMPS
+_I2C_SLAVE = 0x0703
+_I2C_SMBUS = 0x0720
+_I2C_SMBUS_READ = 1
+_I2C_SMBUS_BYTE_DATA = 2
+_I2C_SMBUS_WORD_DATA = 3
+_SPD5118_MR0_DEV_TYPE = 0x51
+_SPD5118_MR1_DEV_TYPE = 0x18
+_SPD5118_REG_TS_LSB = 0x31
+_SPD_I2C_REPROBE_INTERVAL = 30.0
 
-    temps: List[float] = []
-    for hdir in get_hwmons_by_name("spd5118"):
-        temp_file = os.path.join(hdir, "temp1_input")
-        if os.path.isfile(temp_file):
+
+class _I2CSmbusIoctl(ctypes.Structure):
+    _fields_ = [
+        ("read_write", ctypes.c_uint8),
+        ("command", ctypes.c_uint8),
+        ("size", ctypes.c_uint32),
+        ("data", ctypes.POINTER(ctypes.c_uint8 * 34)),
+    ]
+
+
+def _smbus_read(fd: int, cmd: int, size: int) -> Tuple[int, int]:
+    """Performs a read-only SMBus ioctl transaction (byte or word)."""
+    buf = (ctypes.c_uint8 * 34)()
+    req = _I2CSmbusIoctl(_I2C_SMBUS_READ, cmd, size, ctypes.pointer(buf))
+    fcntl.ioctl(fd, _I2C_SMBUS, req)
+    return buf[0], buf[1]
+
+
+def _decode_spd5118_temp(raw_word: int) -> Optional[float]:
+    """Decodes JEDEC SPD5118 MR49/MR50 (13-bit signed, 0.25 C/LSB shifted by 2)."""
+    signed_13 = ((raw_word & 0x1FFF) ^ 0x1000) - 0x1000
+    temp_c = round((signed_13 >> 2) * 0.25, 1)
+    if not (-40.0 <= temp_c <= 125.0):
+        return None
+    return temp_c
+
+
+def _discover_spd5118_i2c_targets() -> Tuple[List[Tuple[str, int, int]], Optional[str]]:
+    """
+    Finds unbound SPD5118 DDR5 thermal hubs on Intel SMBus I801 adapters
+    using read-only MR0/MR1 identification (0x51/0x18) on addresses 0x50..0x57.
+    """
+    targets: List[Tuple[str, int, int]] = []
+    adapters: List[Tuple[int, str]] = []
+    for path in sorted(glob.glob("/sys/bus/i2c/devices/i2c-*")):
+        base = os.path.basename(path)
+        suffix = base[4:]
+        if not suffix.isdigit():
+            continue
+        try:
+            with open(os.path.join(path, "name"), "r") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name.startswith("SMBus I801"):
+            adapters.append((int(suffix), f"/dev/{base}"))
+
+    if not adapters:
+        return [], "no hwmon spd5118; no SMBus I801 adapter found"
+
+    errors: List[str] = []
+    for bus_id, dev_path in adapters:
+        if not os.path.exists(dev_path):
+            errors.append(f"{dev_path}: missing (i2c_dev not loaded)")
+            continue
+        try:
+            # Linux i2c-dev requires O_RDWR even for I2C_SMBUS_READ ioctls.
+            fd = os.open(dev_path, os.O_RDWR)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                errors.append(f"{dev_path}: permission denied (add user to 'i2c' group)")
+            else:
+                errors.append(f"{dev_path}: {exc.strerror or exc}")
+            continue
+        try:
+            for addr in range(0x50, 0x58):
+                if os.path.exists(f"/sys/bus/i2c/devices/{bus_id}-{addr:04x}/driver"):
+                    continue
+                try:
+                    fcntl.ioctl(fd, _I2C_SLAVE, addr)
+                except OSError as exc:
+                    if exc.errno == errno.EBUSY:
+                        continue
+                    errors.append(f"{dev_path}@0x{addr:02x}: {exc.strerror or exc}")
+                    continue
+                try:
+                    mr0, _ = _smbus_read(fd, 0x00, _I2C_SMBUS_BYTE_DATA)
+                    if mr0 != _SPD5118_MR0_DEV_TYPE:
+                        continue
+                    mr1, _ = _smbus_read(fd, 0x01, _I2C_SMBUS_BYTE_DATA)
+                    if mr1 == _SPD5118_MR1_DEV_TYPE:
+                        targets.append((dev_path, bus_id, addr))
+                except OSError as exc:
+                    if exc.errno in (errno.ENXIO, errno.EREMOTEIO):
+                        continue
+                    errors.append(f"{dev_path}@0x{addr:02x}: {exc.strerror or exc}")
+        finally:
+            os.close(fd)
+
+    if targets:
+        return targets, None
+    if errors:
+        return [], "no hwmon spd5118; " + "; ".join(errors)
+    return [], "no hwmon spd5118; no SPD5118 hub found on SMBus I801 (0x50-0x57)"
+
+
+def get_spd_ram_telemetry(ttl: float = 0.0) -> Dict[str, Any]:
+    """
+    Reads DDR5 SPD5118 temperatures with explicit source reporting and zero silent fallbacks.
+    - Prefers kernel hwmon/spd5118 whenever bound (never pokes /dev/i2c-* alongside it).
+    - When hwmon/spd5118 is absent (e.g. Linux 7.4+ with BIOS SPD Write Disable), reads
+      volatile temperature registers MR49/MR50 read-only via Intel SMBus I801 i2c-dev.
+    """
+    global _CACHED_SPD_RESULT, _CACHED_SPD_TIME
+    global _CACHED_SPD_I2C_TARGETS, _CACHED_SPD_I2C_PROBE_TIME, _CACHED_SPD_I2C_ERROR
+
+    now = time.monotonic()
+    if ttl > 0.0 and _CACHED_SPD_RESULT is not None and (now - _CACHED_SPD_TIME) < ttl:
+        return _CACHED_SPD_RESULT
+
+    hwmons = get_hwmons_by_name("spd5118")
+    if hwmons:
+        _CACHED_SPD_I2C_TARGETS = None
+        _CACHED_SPD_I2C_PROBE_TIME = 0.0
+        _CACHED_SPD_I2C_ERROR = None
+        temps: List[float] = []
+        errors: List[str] = []
+        for hdir in hwmons:
+            temp_file = os.path.join(hdir, "temp1_input")
+            if not os.path.isfile(temp_file):
+                continue
             try:
                 with open(temp_file, "r") as tf:
                     temps.append(round(int(tf.read().strip()) / 1000.0, 1))
-            except Exception:
-                pass
-    _CACHED_SPD_TEMPS = temps
+            except (OSError, ValueError) as exc:
+                errors.append(f"{temp_file}: {exc}")
+        result: Dict[str, Any] = {
+            "temps_c": temps,
+            "source": "hwmon" if temps else "unavailable",
+            "error": "; ".join(errors) if errors else None,
+        }
+        _CACHED_SPD_RESULT = result
+        _CACHED_SPD_TIME = now
+        return result
+
+    need_probe = _CACHED_SPD_I2C_TARGETS is None or (
+        not _CACHED_SPD_I2C_TARGETS and (now - _CACHED_SPD_I2C_PROBE_TIME) >= _SPD_I2C_REPROBE_INTERVAL
+    )
+    if need_probe:
+        _CACHED_SPD_I2C_TARGETS, _CACHED_SPD_I2C_ERROR = _discover_spd5118_i2c_targets()
+        _CACHED_SPD_I2C_PROBE_TIME = now
+
+    if not _CACHED_SPD_I2C_TARGETS:
+        result = {"temps_c": [], "source": "unavailable", "error": _CACHED_SPD_I2C_ERROR}
+        _CACHED_SPD_RESULT = result
+        _CACHED_SPD_TIME = now
+        return result
+
+    temps = []
+    errors = []
+    by_dev: Dict[str, List[int]] = {}
+    for dev_path, _bus_id, addr in _CACHED_SPD_I2C_TARGETS:
+        by_dev.setdefault(dev_path, []).append(addr)
+
+    read_failed = False
+    for dev_path, addrs in by_dev.items():
+        try:
+            fd = os.open(dev_path, os.O_RDWR)
+        except OSError as exc:
+            read_failed = True
+            errors.append(f"{dev_path}: {exc.strerror or exc}")
+            continue
+        try:
+            for addr in addrs:
+                try:
+                    fcntl.ioctl(fd, _I2C_SLAVE, addr)
+                    lsb, msb = _smbus_read(fd, _SPD5118_REG_TS_LSB, _I2C_SMBUS_WORD_DATA)
+                    temp_c = _decode_spd5118_temp(lsb | (msb << 8))
+                    if temp_c is None:
+                        read_failed = True
+                        errors.append(f"{dev_path}@0x{addr:02x}: invalid MR49/MR50 raw=0x{(lsb | (msb << 8)):04x}")
+                    else:
+                        temps.append(temp_c)
+                except OSError as exc:
+                    read_failed = True
+                    errors.append(f"{dev_path}@0x{addr:02x}: {exc.strerror or exc}")
+        finally:
+            os.close(fd)
+
+    if read_failed:
+        _CACHED_SPD_I2C_TARGETS = None
+        _CACHED_SPD_I2C_PROBE_TIME = 0.0
+        _CACHED_SPD_I2C_ERROR = None
+
+    result = {
+        "temps_c": temps,
+        "source": "i2c-smbus-ro" if temps else "unavailable",
+        "error": "; ".join(errors) if errors else None,
+    }
+    _CACHED_SPD_RESULT = result
     _CACHED_SPD_TIME = now
-    return temps
+    return result
+
+
+def get_spd_ram_temps(ttl: float = 0.0) -> List[float]:
+    """Reads DDR5 SPD thermal sensor temperatures in degrees Celsius."""
+    return get_spd_ram_telemetry(ttl=ttl)["temps_c"]
 
 
 _CACHED_SYSTEM_MODEL: Optional[str] = None
@@ -1525,8 +1787,11 @@ def get_memory_hardware_info() -> Dict[str, Any]:
 _CACHED_NVME_META: Optional[List[Dict[str, Any]]] = None
 _CACHED_NVME_DRIVES: Optional[List[Dict[str, Any]]] = None
 _CACHED_NVME_TIME: float = 0.0
-_CACHED_SPD_TEMPS: Optional[List[float]] = None
+_CACHED_SPD_RESULT: Optional[Dict[str, Any]] = None
 _CACHED_SPD_TIME: float = 0.0
+_CACHED_SPD_I2C_TARGETS: Optional[List[Tuple[str, int, int]]] = None
+_CACHED_SPD_I2C_PROBE_TIME: float = 0.0
+_CACHED_SPD_I2C_ERROR: Optional[str] = None
 _CACHED_BATTERY_INFO: Optional[Dict[str, Any]] = None
 _CACHED_BATTERY_TIME: float = 0.0
 

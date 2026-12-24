@@ -43,7 +43,7 @@ from legion_core import (
     get_panel_info,
     get_active_display_info,
     get_cooling_fans,
-    get_spd_ram_temps,
+    get_spd_ram_telemetry,
     get_system_model,
     get_memory_hardware_info,
     get_nvme_temps,
@@ -51,6 +51,7 @@ from legion_core import (
     get_cpu_package_temp,
     get_battery_info,
     get_conservation_mode,
+    set_conservation_mode,
     get_platform_profile,
     get_daemon_status,
     get_rapl_mmio_limits,
@@ -708,12 +709,15 @@ class TelemetryCollector:
     def get_memory_info(self, ttl: float = 0.0) -> Dict[str, Any]:
         """Reads system RAM, SPD temperatures, and SMBIOS Type 17 DIMM hardware metadata."""
         hw = get_memory_hardware_info()
+        spd_tel = get_spd_ram_telemetry(ttl=ttl)
         res = {
             "total_gib": 0.0,
             "used_gib": 0.0,
             "available_gib": 0.0,
             "percent": 0.0,
-            "spd_temps_c": get_spd_ram_temps(ttl=ttl),
+            "spd_temps_c": spd_tel["temps_c"],
+            "spd_source": spd_tel["source"],
+            "spd_error": spd_tel["error"],
             "hardware": hw,
         }
         try:
@@ -1824,14 +1828,9 @@ def _dispatch_tui_action(key: bytes) -> Tuple[str, bool]:
             return "Profile node not writable", False
 
         if key in (b"c", b"C"):
-            active, node = get_conservation_mode()
-            new_val = "0" if active else "1"
-            if os.path.isfile(node) and os.access(node, os.W_OK):
-                with open(node, "w") as f:
-                    f.write(new_val)
-                label = "Conservation 80% ON" if new_val == "1" else "Full Charge 100% ON"
-                return label, False
-            return "Conservation node not writable", False
+            active, _ = get_conservation_mode()
+            _ok, msg = set_conservation_mode(not active)
+            return msg, False
 
         if key in (b"r", b"R"):
             lhz_bin = os.path.join(SCRIPT_DIR, "lhz")
