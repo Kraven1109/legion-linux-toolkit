@@ -1,9 +1,9 @@
 # AGENTS.md — Architectural Directives & Design Philosophy
 
-> **Target Environment:** Lenovo Legion Pro 7 16IAX10H (Type `83F5`, BIOS `Q7CN78WW`)  
-> **Operating System:** CachyOS Linux (Kernel 7.2+, KDE Plasma 6 Wayland, dual-boot with Windows 11)  
+> **Target Environment:** Lenovo Legion Pro 7 16IAX10H (Type `83F5`, BIOS `Q7CN83WW`)  
+> **Operating System:** CachyOS Linux (Kernel 7.4+, KDE Plasma 6 Wayland, dual-boot with Windows 11)  
 > **Audience:** AI Coding Assistants (Antigravity, Claude, ChatGPT, etc.) and System Maintainers  
-> **Last Updated:** September 2026
+> **Last Updated:** December 2026
 
 ---
 
@@ -26,7 +26,7 @@ Every AI agent working on this repository or operating system **MUST strictly ad
 ### Rule 2: Strict Permission Architecture (`/etc/tmpfiles.d/` for `/sys/`, `/etc/udev/rules.d/` for `/dev/input/`)
 To ensure 100% sudo-less operation that persists across reboots without breaking, permissions MUST strictly adhere to this architectural boundary:
 1. **`/sys/` Static Sysfs Nodes $\rightarrow$ Managed by `/etc/tmpfiles.d/*.conf`:**
-   - `/etc/tmpfiles.d/lenovo_conservation.conf` $\rightarrow$ Battery charge cap (`0666` on `conservation_mode` for `lbat`).
+   - `/etc/tmpfiles.d/lenovo_conservation.conf` $\rightarrow$ Battery charge cap (`0666` on `/sys/class/power_supply/BAT0/charge_types`, replacing deprecated `ideapad_acpi` `conservation_mode` on Linux 7.x+; legacy `conservation_mode` lines retained for older kernels).
    - `/etc/tmpfiles.d/lenovo_platform_profile.conf` $\rightarrow$ Power & thermal profiles (`0666` on `platform_profile` for `lmode` & Fn+Q).
    - `/etc/tmpfiles.d/lenovo_rapl_mmio.conf` $\rightarrow$ MMIO RAPL CPU package limits (`0666` on canonical non-symlink `constraint_0_power_limit_uw` and `constraint_1_power_limit_uw` under `/sys/devices/virtual/powercap/intel-rapl-mmio/intel-rapl-mmio:0/`), Intel TCC thermal ceiling offset (`0666` on `/sys/devices/pci0000:00/0000:00:04.0/tcc_offset_degree_celsius`), read-only access (`0444`) to SMBIOS Type 17 memory entries (`/sys/firmware/dmi/entries/17-*/raw`), and unprivileged i915/xe GPU PMU engine counters (`perf_event_paranoid = 0`) for `lstats`.
    - `/etc/tmpfiles.d/lenovo_drm_dpms.conf` (paired with the `SUBSYSTEM=="drm"` udev rule in `99-lenovo-input.rules` so permissions apply reliably even when GPU drivers probe after `systemd-tmpfiles`) $\rightarrow$ `0666` on `/sys/class/drm/card*-{DP,HDMI}-*/status` so `legion-profile-osd` can temporarily pin external DRM connectors during DPMS sleep (single-user workstation trade-off: grants local processes write access to external DRM connector `status` nodes).
@@ -51,7 +51,7 @@ To ensure 100% sudo-less operation that persists across reboots without breaking
   * **`lmode`** $\rightarrow$ Power & Thermal profile manager (`quiet`, `balanced`, `perf`, `extreme`).
   * **`lhz`** $\rightarrow$ Display Refresh Rate toggle (240Hz $\leftrightarrow$ 60Hz) & Display Recovery (`lhz fix`).
   * **`lcolor`** $\rightarrow$ Native Display Color Profile manager with EDID panel matching (`sRGB`, `DisplayP3`, `DCIP3`, `AdobeRGB`, `REC709`, `Native`).
-  * **`lstats`** $\rightarrow$ Hardware & Platform Telemetry CLI (Responsive 2×2 card TUI + full-width `[e]` Top 5 Consumers card with `[o]` CPU/RAM/VRAM sorting and inline proportional bar, `[g]` Sparkline/Braille/Gauge trend view toggle, isolated forked NVML worker with D3cold idle backoff, per-PID VRAM tracking & GPU firmware version display, Intel i915/xe PMU + RAPL PP1 iGPU telemetry, SMBIOS Type 17 memory topology, per-SSD NVMe PCIe telemetry, per-connector GPU MUX routing, JSON/Watch/Short modes; when terminal focus reporting is available, unfocused watch mode uses a 5s minimum interval without interrupting monitoring or NVML D3cold behavior).
+  * **`lstats`** $\rightarrow$ Hardware & Platform Telemetry CLI (Responsive 2×2 card TUI + full-width `[e]` Top 5 Consumers card with `[o]` CPU/RAM/VRAM sorting and inline proportional bar, `[g]` Sparkline/Braille/Gauge trend view toggle, isolated forked NVML worker with D3cold idle backoff, per-PID VRAM tracking & GPU firmware version display, Intel i915/xe PMU + RAPL PP1 iGPU telemetry, DDR5 SPD5118 telemetry via `hwmon/spd5118` or read-only `SMBus I801` `i2c-dev` `MR49`/`MR50` on Linux 7.4+ when BIOS enables `SPD Write Disable`, with explicit `spd_source`/`spd_error` reporting, SMBIOS Type 17 memory topology, per-SSD NVMe PCIe telemetry, per-connector GPU MUX routing, JSON/Watch/Short modes; when terminal focus reporting is available, unfocused watch mode uses a 5s minimum interval without interrupting monitoring or NVML D3cold behavior).
   * **`lcopilot`** $\rightarrow$ External keyboard & CLI trigger for Copilot Tap, Quick Launch menu, and Fn+N via `legion-profile-osd` UNIX datagram IPC.
   * **`test-hotkey`** $\rightarrow$ Standalone pure-Python evdev event sniffer.
 * **Naming Safety:** NEVER shadow existing system binaries. (For example, `/usr/bin/bat` on Arch/CachyOS is a well-known `cat` clone with syntax highlighting; naming a script `bat` will break user workflows. Always use `lbat`).
