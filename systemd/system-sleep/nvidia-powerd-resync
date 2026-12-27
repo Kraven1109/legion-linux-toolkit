@@ -1,9 +1,93 @@
 #!/bin/sh
-# Re-sync nvidia-powerd Dynamic Boost after S3/s2idle/hibernate resume on AC power.
-# Arms the shared debounced timer so resume and AC uevents coalesce into a single
-# restart ordered after nvidia-resume.service (skipped automatically on battery).
+# Re-sync NVIDIA GSP external power state and nvidia-powerd Dynamic Boost
+# after S3/s2idle/hibernate resume or Mains AC replug.
+# - Called by systemd-sleep with "$1" = "post": arms the shared debounced timer
+#   ordered after nvidia-resume.service (skipped automatically on battery).
+# - Called by nvidia-powerd-resync.service with "$1" = "sync-gsp": synchronizes
+#   non-D3cold NVIDIA GSP external power state to AC (0) via RM control ioctl
+#   0x2080205b with guaranteed RM client and file-descriptor cleanup.
+
 case "$1" in
     post)
-        /usr/bin/systemctl start --no-block nvidia-powerd-resync.timer >/dev/null 2>&1 || true
+        "${LEGION_SYSTEMCTL:-/usr/bin/systemctl}" start --no-block nvidia-powerd-resync.timer >/dev/null 2>&1 || true
+        ;;
+    sync-gsp)
+        if [ -x /usr/bin/python3 ]; then
+            /usr/bin/python3 - <<'PY' >/dev/null 2>&1 || true
+import ctypes, fcntl, glob, os, struct
+
+PCI_GLOB = os.environ.get("LEGION_PCI_VENDOR_GLOB", "/sys/bus/pci/devices/*/vendor")
+CTL_PATH = os.environ.get("LEGION_NV_CTL", "/dev/nvidiactl")
+DEV_PATH = os.environ.get("LEGION_NV_DEV", "/dev/nvidia0")
+
+def _is_d3cold():
+    for v_path in sorted(glob.glob(PCI_GLOB)):
+        try:
+            if open(v_path).read().strip().lower() != "0x10de":
+                continue
+            dev_dir = os.path.dirname(v_path)
+            if not open(os.path.join(dev_dir, "class")).read().strip().lower().startswith("0x03"):
+                continue
+            st_path = os.path.join(dev_dir, "power", "runtime_status")
+            if os.path.isfile(st_path):
+                return open(st_path).read().strip().lower() in ("suspended", "suspending")
+        except OSError:
+            continue
+    return False
+
+def _iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord("F") << 8) | nr
+
+if not _is_d3cold() and os.path.exists(CTL_PATH) and os.path.exists(DEV_PATH):
+    ctl_fd = None
+    dev_fd = None
+    h_client = 0
+    try:
+        ctl_fd = os.open(CTL_PATH, os.O_RDWR | os.O_CLOEXEC)
+        dev_fd = os.open(DEV_PATH, os.O_RDWR | os.O_CLOEXEC)
+        hc = ctypes.c_uint32(0)
+        b = bytearray(struct.pack("<IIIIQII", 0, 0, 0, 0x41, ctypes.addressof(hc), 0, 0))
+        fcntl.ioctl(ctl_fd, _iowr(0x2B, 32), b)
+        r = struct.unpack("<IIIIQII", b)
+        if r[6] == 0:
+            h_client = int(hc.value or r[2])
+        if h_client:
+            at = (ctypes.c_uint32 * 33)(*([0xFFFFFFFF] * 33))
+            at[0] = 0xFFFF
+            cb = bytearray(struct.pack("<IIIIQII", h_client, h_client, 0x215, 0, ctypes.addressof(at), 132, 0))
+            fcntl.ioctl(ctl_fd, _iowr(0x2A, 32), cb)
+            if struct.unpack("<IIIIQII", cb)[6] == 0:
+                dp = (ctypes.c_ubyte * 256)()
+                db = bytearray(struct.pack("<IIIIQII", h_client, h_client, 0x4C470001, 0x80, ctypes.addressof(dp), 0, 0))
+                fcntl.ioctl(ctl_fd, _iowr(0x2B, 32), db)
+                sp = (ctypes.c_ubyte * 64)()
+                sb = bytearray(struct.pack("<IIIIQII", h_client, 0x4C470001, 0x4C470002, 0x2080, ctypes.addressof(sp), 0, 0))
+                fcntl.ioctl(ctl_fd, _iowr(0x2B, 32), sb)
+                cur = ctypes.c_uint32(0xFFFFFFFF)
+                gb = bytearray(struct.pack("<IIIIQII", h_client, 0x4C470002, 0x2080205A, 0, ctypes.addressof(cur), 4, 0))
+                fcntl.ioctl(ctl_fd, _iowr(0x2A, 32), gb)
+                if struct.unpack("<IIIIQII", gb)[6] == 0 and cur.value != 0:
+                    ps = ctypes.c_uint32(0)
+                    pb = bytearray(struct.pack("<IIIIQII", h_client, 0x4C470002, 0x2080205B, 0, ctypes.addressof(ps), 4, 0))
+                    fcntl.ioctl(ctl_fd, _iowr(0x2A, 32), pb)
+    finally:
+        if ctl_fd is not None and h_client:
+            try:
+                fb = bytearray(struct.pack("<IIII", h_client, h_client, h_client, 0))
+                fcntl.ioctl(ctl_fd, _iowr(0x29, 16), fb)
+            except OSError:
+                pass
+        if dev_fd is not None:
+            try:
+                os.close(dev_fd)
+            except OSError:
+                pass
+        if ctl_fd is not None:
+            try:
+                os.close(ctl_fd)
+            except OSError:
+                pass
+PY
+        fi
         ;;
 esac

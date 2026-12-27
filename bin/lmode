@@ -224,15 +224,18 @@ from legion_core import (
     is_ac_online,
     is_nvidia_gpu_suspended,
     send_daemon_ipc,
+    sync_nvidia_power_source,
     sync_rapl_mmio,
     sync_tcc_offset,
     verify_and_recover_gpu_tgp,
 )
 target = sys.argv[2]
+ac_now = is_ac_online()
 res = sync_rapl_mmio(profile_id=target)
 tcc = sync_tcc_offset(profile_id=target)
+high_tgp_ac = target in ("performance", "max-power") and ac_now and not is_nvidia_gpu_suspended()
+ps_res = {} if high_tgp_ac else sync_nvidia_power_source(ac_online=ac_now)
 cl_cfg = get_cross_load_profile_config(profile_id=target)
-send_daemon_ipc("sync_rapl")
 notes = []
 if res.get("applied"):
     pwr = "AC" if res.get("ac_online") else "Battery"
@@ -249,16 +252,24 @@ if res.get("reason") == "readback_mismatch":
 tcc_max = tcc.get("tjmax_c")
 if tcc.get("applied") and tcc_max is not None:
     notes.append(f"TCC: {tcc_max}°C")
-if target in ("performance", "max-power") and is_ac_online() and not is_nvidia_gpu_suspended():
-    time.sleep(0.35)
+if ps_res.get("changed"):
+    notes.append(f"GSP power: {ps_res.get('before')}->{ps_res.get('after')}")
+if high_tgp_ac:
+    time.sleep(0.2)
     tgp = verify_and_recover_gpu_tgp(profile_id=target)
     if tgp.get("recovered"):
         bw = tgp.get("before_w")
         aw = tgp.get("after_w")
         bw_s = f"{bw:.0f}W" if bw is not None else "?"
         aw_s = f"{aw:.0f}W" if aw is not None else "?"
-        extra = " + powerd resync" if tgp.get("resync_triggered") else " (run: lmode fix)"
+        if tgp.get("resync_triggered"):
+            extra = " + powerd resync"
+        elif tgp.get("power_source_synced"):
+            extra = " via GSP AC sync"
+        else:
+            extra = " (run: lmode fix)"
         notes.append(f"GPU TGP recovered: {bw_s}->{aw_s}{extra}")
+send_daemon_ipc("sync_rapl")
 if notes:
     print(" (" + " • ".join(notes) + ")")
 ' "$SCRIPT_DIR" "$target" || true)
@@ -306,28 +317,65 @@ fix_gpu_tgp() {
         fi
     fi
 
+    local gpu_suspended=0
     if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/legion_core.py" ]]; then
-        python3 -c '
+        local ps_line=""
+        ps_line=$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
-from legion_core import send_daemon_ipc, sync_rapl_mmio, sync_tcc_offset
+from legion_core import (
+    is_nvidia_gpu_suspended,
+    send_daemon_ipc,
+    sync_nvidia_power_source,
+    sync_rapl_mmio,
+    sync_tcc_offset,
+)
 sync_rapl_mmio(profile_id=sys.argv[2])
 sync_tcc_offset(profile_id=sys.argv[2])
+ps = sync_nvidia_power_source()
 send_daemon_ipc("sync_rapl")
-' "$SCRIPT_DIR" "$target" || true
+if ps.get("reason") == "d3cold" or is_nvidia_gpu_suspended():
+    print("D3COLD")
+elif ps.get("changed"):
+    b = ps.get("before", "?")
+    a = ps.get("after", "?")
+    print(f"CHANGED:{b}->{a}")
+elif ps.get("checked"):
+    a = ps.get("after", "?")
+    print(f"OK:{a}")
+else:
+    r = ps.get("reason", "unknown")
+    print(f"SKIP:{r}")
+' "$SCRIPT_DIR" "$target" || true)
+        case "$ps_line" in
+            D3COLD)
+                gpu_suspended=1
+                echo "   • NVIDIA GSP power state: skipped (GPU in D3cold)"
+                ;;
+            CHANGED:*)
+                echo "   • Resynced NVIDIA GSP power state: ${ps_line#CHANGED:}"
+                ;;
+            OK:*)
+                echo "   • Verified NVIDIA GSP power state: ${ps_line#OK:}"
+                ;;
+        esac
     fi
 
-    if [[ $resync_ok -eq 1 ]]; then
-        sleep 3.5
+    if [[ $gpu_suspended -eq 1 ]]; then
+        echo "   • GPU state: suspended (D3cold)"
     else
-        sleep 0.5
-    fi
+        if [[ $resync_ok -eq 1 ]]; then
+            sleep 3.5
+        else
+            sleep 0.5
+        fi
 
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        local gpu_line
-        gpu_line=$(nvidia-smi --query-gpu=pstate,power.draw,enforced.power.limit,clocks.gr,clocks.mem --format=csv,noheader 2>/dev/null || true)
-        if [[ -n "$gpu_line" ]]; then
-            echo "   • GPU state: $gpu_line"
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            local gpu_line
+            gpu_line=$(nvidia-smi --query-gpu=pstate,power.draw,enforced.power.limit,clocks.gr,clocks.mem --format=csv,noheader 2>/dev/null || true)
+            if [[ -n "$gpu_line" ]]; then
+                echo "   • GPU state: $gpu_line"
+            fi
         fi
     fi
     get_status

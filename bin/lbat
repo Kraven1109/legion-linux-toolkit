@@ -15,8 +15,14 @@ else
     MODE_KIND="legacy"
     NODE="$LEGACY_NODE"
     if [[ ! -f "$NODE" ]]; then
-        FOUND=$(find /sys/devices/ -name "conservation_mode" 2>/dev/null | head -n 1 || true)
-        if [[ -n "$FOUND" && -f "$FOUND" ]]; then
+        FOUND=""
+        for candidate in /sys/bus/platform/devices/VPC2004:*/conservation_mode; do
+            if [[ -f "$candidate" ]]; then
+                FOUND="$candidate"
+                break
+            fi
+        done
+        if [[ -n "$FOUND" ]]; then
             NODE="$FOUND"
         else
             echo "[ERROR] Lenovo battery charge control node not found." >&2

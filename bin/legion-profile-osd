@@ -46,12 +46,26 @@ from legion_core import (
     HOTKEY_NODE,
     ICON_DIR,
     IPC_SOCKET_PATH,
+    KEY_COPILOT,
+    KEY_FN_N,
+    KEY_REFRESH_RATE_TOGGLE,
+    KEY_UNKNOWN_VPC,
+    SCANCODE_FN_L_A,
+    SCANCODE_FN_L_B,
+    SCANCODE_FN_N,
     auto_promote_low_power_on_ac,
+    classify_vpc_hotkey_press,
     ensure_gui_environment,
+    evaluate_cross_load_step,
+    evaluate_power_event_policy,
     get_cross_load_profile_config,
     is_ac_online,
     is_nvidia_gpu_suspended,
     load_config,
+    numlock_kcminputrc_value,
+    should_persist_numlock_state,
+    should_release_nvml_for_d3cold,
+    sync_nvidia_power_source,
     sync_rapl_mmio,
     sync_tcc_offset,
     verify_and_recover_gpu_tgp,
@@ -63,17 +77,6 @@ KBD_SYMLINK = "/dev/input/by-path/pci-0000:80:14.0-usb-0:4:1.0-event-kbd"
 DEFAULT_COPILOT_CMD = {"action": "smart_terminal", "exec": "alacritty", "process": "alacritty"}
 LHZ_BIN = os.path.expanduser("~/.local/bin/lhz")
 LCOLOR_BIN = os.path.expanduser("~/.local/bin/lcolor")
-
-# Linux Input Event Codes
-KEY_REFRESH_RATE_TOGGLE = 562
-KEY_UNKNOWN_VPC = 240  # Generic unmapped VPC keycode (shared by Fn+L, Fn+Up/Down arrows — filter by scancode)
-KEY_COPILOT = 193      # KEY_F23 emitted exclusively by Copilot key
-KEY_FN_N = 618         # Fn+N (scancode 0x012a) — default: "device info" (useless), repurposed
-
-# Scancodes on VPC2004 for Fn+L (repurposed to Color Profile Cycling)
-SCANCODE_FN_L_A = 0x012c
-SCANCODE_FN_L_B = 0x012b
-SCANCODE_FN_N    = 0x012a  # Fn+N scancode on VPC2004
 
 DEFAULT_CANDIDATES = [
     {"key": "1", "name": "Terminal (Konsole)", "exec": "konsole"},
@@ -2396,6 +2399,15 @@ def run_crossload_worker(cfg: dict) -> None:
                         break
                     continue
 
+                if is_ac_online():
+                    ps_wake = sync_nvidia_power_source(ac_online=True)
+                    if ps_wake.get("changed"):
+                        print(
+                            f"[POWER/GPU_SOURCE] {profile} (AC) ➔ Resynced NVIDIA GSP power state "
+                            f"{ps_wake.get('before')}➔{ps_wake.get('after')} (GPU_WAKE)",
+                            flush=True,
+                        )
+
                 if nvml.nvmlEventSetCreate(ctypes.byref(eset)) == 0:
                     if nvml.nvmlDeviceRegisterEvents(dev, ctypes.c_ulonglong(NVML_EVENT_PSTATE), eset) == 0:
                         events_ready = True
@@ -2428,58 +2440,59 @@ def run_crossload_worker(cfg: dict) -> None:
 
                     pstate = int(pstate_c.value)
                     gpu_w = power_mw_c.value / 1000.0
+                    step = evaluate_cross_load_step(
+                        pstate=pstate,
+                        gpu_w=gpu_w,
+                        cur_pl1=cur_pl1,
+                        cur_pl2=cur_pl2,
+                        active_mode=active_mode,
+                        gpu_ema=gpu_ema,
+                        idle_streak=idle_streak,
+                        release_streak=release_streak,
+                        cfg={
+                            "base_pl1_w": base_pl1,
+                            "base_pl2_w": base_pl2,
+                            "total_budget_w": total_budget_w,
+                            "min_cpu_w": min_cpu_w,
+                            "gpu_engage_w": gpu_engage_w,
+                            "gpu_release_w": gpu_release_w,
+                            "step_w": step_w,
+                        },
+                    )
+                    active_mode = step["active_mode"]
+                    gpu_ema = step["gpu_ema"]
+                    idle_streak = step["idle_streak"]
+                    release_streak = step["release_streak"]
 
-                    if not active_mode:
-                        if pstate <= 4 or gpu_w >= gpu_engage_w:
-                            active_mode = True
-                            gpu_ema = gpu_w
-                            idle_streak = 0
-                            release_streak = 0
-                            p8_idle_since = None
-                        else:
-                            _apply_limits(base_pl1, base_pl2, gpu_w, pstate)
-                            if last_published_status != "armed" or abs(gpu_w - last_published_gpu) >= 10.0:
-                                _publish_state("armed", gpu_w, pstate)
-                                last_published_gpu = gpu_w
-                                last_published_status = "armed"
+                    if step["action"] == "idle_wait":
+                        _apply_limits(base_pl1, base_pl2, gpu_w, pstate)
+                        if last_published_status != "armed" or abs(gpu_w - last_published_gpu) >= 10.0:
+                            _publish_state("armed", gpu_w, pstate)
+                            last_published_gpu = gpu_w
+                            last_published_status = "armed"
 
-                            # Release NVML handle when no display is on dGPU so RTX 5090 can enter D3cold (0W)
-                            now_m = time.monotonic()
-                            if p8_idle_since is None:
-                                p8_idle_since = now_m
-                            if (
-                                gpu_w < 20.0
-                                and not _is_dgpu_display_connected()
-                                and (now_m - p8_idle_since) >= 4.0
-                                and (now_m - last_d3cold_probe_ts) >= 60.0
-                            ):
-                                want_d3cold_release = True
-                                break
+                        now_m = time.monotonic()
+                        if p8_idle_since is None:
+                            p8_idle_since = now_m
+                        if should_release_nvml_for_d3cold(
+                            gpu_w=gpu_w,
+                            dgpu_display_connected=_is_dgpu_display_connected(),
+                            idle_elapsed_s=now_m - p8_idle_since,
+                            since_last_probe_s=now_m - last_d3cold_probe_ts,
+                        ):
+                            want_d3cold_release = True
+                            break
 
-                            if events_ready:
-                                in_blocking_wait = True
-                                nvml.nvmlEventSetWait_v2(eset, ctypes.byref(ev_data), ctypes.c_uint(5000))
-                                in_blocking_wait = False
-                            else:
-                                if _stdin_eof_wait(2.0):
-                                    stop_requested = True
-                            continue
+                        if events_ready:
+                            in_blocking_wait = True
+                            nvml.nvmlEventSetWait_v2(eset, ctypes.byref(ev_data), ctypes.c_uint(5000))
+                            in_blocking_wait = False
+                        elif _stdin_eof_wait(2.0):
+                            stop_requested = True
+                        continue
 
-                    # Active GPU load mode (P0..P4 or high power draw)
-                    if gpu_ema <= 0.0:
-                        gpu_ema = gpu_w
-                    else:
-                        alpha = 0.65 if gpu_w > gpu_ema else 0.25
-                        gpu_ema = alpha * gpu_w + (1.0 - alpha) * gpu_ema
-
-                    if pstate >= 5 and gpu_w < gpu_release_w:
-                        idle_streak += 1
-                    else:
-                        idle_streak = 0
-
-                    if idle_streak >= 3:
-                        active_mode = False
-                        release_streak = 0
+                    p8_idle_since = None
+                    if step["action"] == "exit_active":
                         p8_idle_since = time.monotonic()
                         _apply_limits(base_pl1, base_pl2, gpu_w, pstate)
                         _publish_state("armed", gpu_w, pstate)
@@ -2487,41 +2500,15 @@ def run_crossload_worker(cfg: dict) -> None:
                         last_published_status = "armed"
                         continue
 
-                    # Compute target CPU PL1/PL2 from remaining thermal budget
-                    is_currently_clamped = cur_pl1 < base_pl1 or cur_pl2 < base_pl2
-                    if not is_currently_clamped and gpu_ema < gpu_engage_w:
-                        t_pl1, t_pl2 = base_pl1, base_pl2
-                    else:
-                        headroom = total_budget_w - gpu_ema
-                        q = int(headroom // step_w) * step_w
-                        if q < base_pl1:
-                            t_pl1 = max(min_cpu_w, q)
-                            t_pl2 = t_pl1  # Lock short-term burst equal to PL1 under heavy GPU load
-                        elif q < base_pl2:
-                            t_pl1 = base_pl1
-                            t_pl2 = max(base_pl1, q)
-                        else:
-                            t_pl1 = base_pl1
-                            t_pl2 = base_pl2
-
-                    if t_pl1 < cur_pl1 or t_pl2 < cur_pl2:
-                        # Clamp down immediately to prevent thermal spikes
-                        release_streak = 0
-                        _apply_limits(t_pl1, t_pl2, gpu_w, pstate)
+                    if step["action"] == "apply":
+                        _apply_limits(step["target_pl1"], step["target_pl2"], gpu_w, pstate)
                         last_published_gpu = gpu_w
                         last_published_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
-                    elif t_pl1 > cur_pl1 or t_pl2 > cur_pl2:
-                        # Release back up only after 3 consecutive seconds of lower GPU load
-                        release_streak += 1
-                        if release_streak >= 3:
-                            release_streak = 0
-                            _apply_limits(t_pl1, t_pl2, gpu_w, pstate)
-                            last_published_gpu = gpu_w
-                            last_published_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
                     else:
-                        release_streak = 0
                         cur_status = "clamping" if (cur_pl1 < base_pl1 or cur_pl2 < base_pl2) else "armed"
-                        if cur_status != last_published_status or (cur_status == "clamping" and abs(gpu_w - last_published_gpu) >= 5.0):
+                        if cur_status != last_published_status or (
+                            cur_status == "clamping" and abs(gpu_w - last_published_gpu) >= 5.0
+                        ):
                             _publish_state(cur_status, gpu_w, pstate)
                             last_published_gpu = gpu_w
                             last_published_status = cur_status
@@ -2638,7 +2625,31 @@ _last_ac_online_state = None
 _tcc_warned_reason = None
 _tgp_guard_lock = threading.Lock()
 _tgp_guard_in_flight = False
+_tgp_guard_pending = None
 _tgp_guard_last_recovery_ts = 0.0
+_internal_profile_cycle_until = 0.0
+_internal_profile_cycle_target = ""
+
+
+def _make_internal_cycle_cb(target_profile: str):
+    """Creates a callback marking internal balanced -> target_profile recovery writes."""
+    def _cb(active: bool) -> None:
+        global _internal_profile_cycle_until, _internal_profile_cycle_target
+        with _tgp_guard_lock:
+            _internal_profile_cycle_target = target_profile
+            if active:
+                _internal_profile_cycle_until = time.monotonic() + 2.0
+            else:
+                _internal_profile_cycle_until = time.monotonic() + 0.15
+    return _cb
+
+
+def _is_internal_profile_cycle_active(curr_profile: str) -> bool:
+    with _tgp_guard_lock:
+        if time.monotonic() >= _internal_profile_cycle_until:
+            return False
+        return curr_profile in ("balanced", _internal_profile_cycle_target)
+
 
 # --- Live Event-Driven NumLock Persistence (Zero Shutdown/Plymouth/Wake Race) ---
 _numlock_lock = threading.Lock()
@@ -2701,27 +2712,37 @@ def _is_numlock_transient_window() -> bool:
     Returns True while sleep, S3 resume, recent DPMS wake (<4s), or the lockscreen
     is active so hardware/KWin LED re-syncs never overwrite kcminputrc.
     """
-    if _idle_guard.is_sleeping_or_idle or _idle_guard._in_s3_sleep or _idle_guard.in_s3_resume_window:
-        return True
-    if _idle_guard._last_wake_ts > 0.0 and (time.monotonic() - _idle_guard._last_wake_ts < 4.0):
-        return True
-    if is_session_locked():
-        return True
-    return False
+    return not should_persist_numlock_state(
+        shutting_down=False,
+        sleeping_or_idle=_idle_guard.is_sleeping_or_idle,
+        in_s3_sleep=_idle_guard._in_s3_sleep,
+        in_s3_resume_window=_idle_guard.in_s3_resume_window,
+        last_wake_ts=_idle_guard._last_wake_ts,
+        now_monotonic=time.monotonic(),
+        session_locked=is_session_locked(),
+        graphical_session_active=True,
+    )
 
 
 def _write_numlock_kcminputrc(led_on: bool, source: str = "LED") -> None:
     global _numlock_last_saved
     with _numlock_lock:
-        if _numlock_shutting_down:
-            return
-    if _is_numlock_transient_window() or not _is_graphical_session_active():
+        shutting_down = _numlock_shutting_down
+    if not should_persist_numlock_state(
+        shutting_down=shutting_down,
+        sleeping_or_idle=_idle_guard.is_sleeping_or_idle,
+        in_s3_sleep=_idle_guard._in_s3_sleep,
+        in_s3_resume_window=_idle_guard.in_s3_resume_window,
+        last_wake_ts=_idle_guard._last_wake_ts,
+        now_monotonic=time.monotonic(),
+        session_locked=is_session_locked(),
+        graphical_session_active=_is_graphical_session_active(),
+    ):
         return
     kw = shutil.which("kwriteconfig6")
     if not kw:
         return
-    # KDE Plasma kcminputrc [Keyboard] NumLock: 0 = force on, 1 = force off
-    target_val = "0" if led_on else "1"
+    target_val = numlock_kcminputrc_value(led_on)
     # Read existing value so we avoid unnecessary disk writes
     cur_val = _numlock_last_saved
     if cur_val is None:
@@ -2781,70 +2802,123 @@ def _schedule_numlock_save(led_on: bool) -> None:
         t.start()
 
 
-def _schedule_gpu_tgp_guard(profile_id: str, cfg: dict) -> None:
+def _schedule_gpu_tgp_guard(
+    profile_id: str,
+    cfg: dict,
+    source: str = "PROFILE",
+    delay_s: float = 1.2,
+    needs_followup: bool = False,
+) -> None:
     """
-    Runs a single-flight, non-blocking check 1.2s after entering performance/max-power
-    on AC. Never wakes a D3cold GPU. If enforced.power.limit is stuck below min_perf_tgp_w,
-    cycles balanced -> profile_id and arms nvidia-powerd-resync.timer (15s cooldown).
+    Coalescing, non-blocking GPU GSP power-source & TGP guard.
+    - Never drops newer transitions arriving while an earlier check is in flight.
+    - Never wakes a D3cold GPU.
+    - On S3_RESUME (needs_followup=True), performs an extra +2.5s follow-up pass so
+      large 17–24 GiB FBSR VRAM restores completing after +1.2s are always synchronized.
     """
-    global _tgp_guard_in_flight
-    if profile_id not in ("performance", "max-power") or not is_ac_online():
-        return
+    global _tgp_guard_in_flight, _tgp_guard_pending
+    req = (profile_id, cfg, source, delay_s, needs_followup)
     with _tgp_guard_lock:
         if _tgp_guard_in_flight:
-            return
-        if (time.monotonic() - _tgp_guard_last_recovery_ts) < 15.0:
+            prev_followup = _tgp_guard_pending[4] if _tgp_guard_pending else False
+            _tgp_guard_pending = (profile_id, cfg, source, delay_s, needs_followup or prev_followup)
             return
         _tgp_guard_in_flight = True
+        _tgp_guard_pending = req
 
-    def _run():
-        global _tgp_guard_in_flight, _tgp_guard_last_recovery_ts
+    def _run_once(cur_prof: str, cur_cfg: dict, tag: str) -> None:
+        global _tgp_guard_last_recovery_ts
+        if is_nvidia_gpu_suspended():
+            return
+        ac_live = is_ac_online()
         try:
-            time.sleep(1.2)
-            if not is_ac_online() or is_nvidia_gpu_suspended():
-                return
-            try:
-                with open(NODE, "r") as f:
-                    live_prof = f.read().strip()
-            except Exception:
-                return
-            if live_prof != profile_id:
-                return
-            res = verify_and_recover_gpu_tgp(profile_id=profile_id, cfg=cfg)
-            if res.get("recovered"):
-                with _tgp_guard_lock:
-                    _tgp_guard_last_recovery_ts = time.monotonic()
-                bw = res.get("before_w")
-                aw = res.get("after_w")
-                bw_s = f"{bw:.0f}W" if bw is not None else "?"
-                aw_s = f"{aw:.0f}W" if aw is not None else "?"
-                resync_s = " + nvidia-powerd-resync" if res.get("resync_triggered") else ""
+            with open(NODE, "r") as f:
+                live_prof = f.read().strip()
+        except Exception:
+            live_prof = cur_prof or ""
+
+        if not (ac_live and live_prof in ("performance", "max-power")):
+            ps_res = sync_nvidia_power_source(ac_online=ac_live)
+            if ps_res.get("changed"):
+                pwr_s = "AC" if ac_live else "Battery"
                 print(
-                    f"[POWER/TGP_GUARD] {profile_id} (AC) stuck at {bw_s} (<{res.get('min_tgp_w')}W) ➔ "
-                    f"cycled balanced➔{profile_id}{resync_s} (now {aw_s})",
+                    f"[POWER/GPU_SOURCE] {live_prof} ({pwr_s}) ➔ Resynced NVIDIA GSP power state "
+                    f"{ps_res.get('before')}➔{ps_res.get('after')} ({tag})",
                     flush=True,
                 )
-        finally:
-            with _tgp_guard_lock:
-                _tgp_guard_in_flight = False
+            return
 
-    threading.Thread(target=_run, daemon=True).start()
+        with _tgp_guard_lock:
+            in_cooldown = (time.monotonic() - _tgp_guard_last_recovery_ts) < 15.0
+        if in_cooldown:
+            ps_res = sync_nvidia_power_source(ac_online=True)
+            if ps_res.get("changed"):
+                print(
+                    f"[POWER/GPU_SOURCE] {live_prof} (AC) ➔ Resynced NVIDIA GSP power state "
+                    f"{ps_res.get('before')}➔{ps_res.get('after')} ({tag})",
+                    flush=True,
+                )
+            return
+
+        res = verify_and_recover_gpu_tgp(
+            profile_id=live_prof,
+            cfg=cur_cfg,
+            on_internal_cycle=_make_internal_cycle_cb(live_prof),
+        )
+        if res.get("recovered"):
+            if res.get("cycled") or res.get("resync_triggered"):
+                with _tgp_guard_lock:
+                    _tgp_guard_last_recovery_ts = time.monotonic()
+            bw = res.get("before_w")
+            aw = res.get("after_w")
+            bw_s = f"{bw:.0f}W" if bw is not None else "?"
+            aw_s = f"{aw:.0f}W" if aw is not None else "?"
+            steps = []
+            if res.get("power_source_synced"):
+                steps.append(f"GSP {res.get('power_source_before')}➔{res.get('power_source_after')}")
+            if res.get("cycled"):
+                steps.append(f"cycled balanced➔{live_prof}")
+            if res.get("resync_triggered"):
+                steps.append("nvidia-powerd-resync")
+            action_s = " + ".join(steps) if steps else "resynced"
+            print(
+                f"[POWER/TGP_GUARD] {live_prof} (AC) stuck at {bw_s} (<{res.get('min_tgp_w')}W) ➔ "
+                f"{action_s} (now {aw_s})",
+                flush=True,
+            )
+
+    def _worker():
+        global _tgp_guard_in_flight, _tgp_guard_pending
+        while True:
+            with _tgp_guard_lock:
+                nxt = _tgp_guard_pending
+                _tgp_guard_pending = None
+                if nxt is None:
+                    _tgp_guard_in_flight = False
+                    return
+            p_id, p_cfg, p_src, p_delay, p_follow = nxt
+            time.sleep(p_delay)
+            _run_once(p_id, p_cfg, f"{p_src}+{p_delay:.1f}s")
+            if p_follow:
+                with _tgp_guard_lock:
+                    if _tgp_guard_pending is None:
+                        _tgp_guard_pending = (p_id, p_cfg, p_src, 2.5, False)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def apply_rapl_mmio(profile_id=None, source="PROFILE"):
-    """Synchronizes MMIO RAPL PL1/PL2, Intel TCC thermal ceiling, and Cross-Load Governor."""
+    """Synchronizes MMIO RAPL PL1/PL2, Intel TCC thermal ceiling, NVIDIA GSP power source, and Cross-Load Governor."""
     global _last_ac_online_state, _tcc_warned_reason
 
     ac_now = is_ac_online()
-    ac_became_online = (_last_ac_online_state is False and ac_now is True)
-    # On noisy battery power_supply uevents where AC online state didn't change and the
-    # cross-load governor is already managing live PL1/PL2, avoid clobbering active clamps.
-    if source == "UEVENT" and _last_ac_online_state == ac_now and _cross_load_gov.is_running():
+    policy = evaluate_power_event_policy(source, _last_ac_online_state, ac_now)
+    if policy["skip_redundant_uevent"]:
         return
     _last_ac_online_state = ac_now
 
     cfg, _ = load_config()
-    if ac_now and (source == "S3_RESUME" or (source == "UEVENT" and ac_became_online)):
+    if policy["should_auto_promote"]:
         promo = auto_promote_low_power_on_ac(cfg=cfg)
         if promo.get("promoted"):
             profile_id = promo["profile"]
@@ -2853,7 +2927,7 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
                 flush=True,
             )
 
-    force_restart = source in ("PROFILE", "IPC", "INIT", "S3_RESUME")
+    force_restart = policy["force_restart_crossload"]
     if force_restart:
         _cross_load_gov.stop()
 
@@ -2904,9 +2978,24 @@ def apply_rapl_mmio(profile_id=None, source="PROFILE"):
                 )
 
     eff_profile = profile_id or res.get("profile")
+    if policy["should_sync_gpu_source"]:
+        ps_res = sync_nvidia_power_source(ac_online=ac_now)
+        if ps_res.get("changed"):
+            pwr_s = "AC" if ac_now else "Battery"
+            print(
+                f"[POWER/GPU_SOURCE] {eff_profile} ({pwr_s}) ➔ "
+                f"Resynced NVIDIA GSP power state {ps_res.get('before')}➔{ps_res.get('after')} ({source})",
+                flush=True,
+            )
+
     _cross_load_gov.sync(profile_id=eff_profile, cfg=cfg, force_restart=force_restart)
-    if ac_now and eff_profile in ("performance", "max-power") and source in ("PROFILE", "IPC", "S3_RESUME", "UEVENT"):
-        _schedule_gpu_tgp_guard(eff_profile, cfg)
+    if policy["should_schedule_tgp_guard"]:
+        _schedule_gpu_tgp_guard(
+            eff_profile,
+            cfg,
+            source=source,
+            needs_followup=policy["needs_post_s3_followup"],
+        )
 
 
 def get_copilot_config():
@@ -4189,11 +4278,14 @@ def main():
                     profile_file.seek(0)
                     curr = profile_file.read().strip()
                     if curr and curr != last_profile_state:
-                        apply_rapl_mmio(curr, source="PROFILE")
-                        send_profile_osd(curr)
-                        last_profile_state = curr
+                        if _is_internal_profile_cycle_active(curr):
+                            last_profile_state = curr
+                        else:
+                            apply_rapl_mmio(curr, source="PROFILE")
+                            send_profile_osd(curr)
+                            last_profile_state = curr
 
-                # Handle Hotkeys (Fn+R & Fn+L)
+                # Handle Hotkeys (Fn+R, Fn+L, Fn+N)
                 elif hotkey_fd and fd == hotkey_fd:
                     while True:
                         try:
@@ -4201,7 +4293,7 @@ def main():
                             if len(data) < 24:
                                 break
                             sec, usec, etype, code, value = struct.unpack("qqHHI", data)
-                            
+
                             # EV_SYN (etype 0) boundary: reset pending scancode
                             if etype == 0:
                                 last_scancode = 0
@@ -4213,28 +4305,22 @@ def main():
                             # EV_KEY (etype 1), value 1 = PRESS
                             elif etype == 1 and value == 1:
                                 now = time.time()
-                                
-                                # Fn + R: Refresh Rate Toggle (Keycode 562)
-                                if code == KEY_REFRESH_RATE_TOGGLE:
+                                hk_action = classify_vpc_hotkey_press(code, last_scancode)
+
+                                if hk_action == "fn_r":
                                     if now - last_toggle_time > 0.4:
                                         last_toggle_time = now
                                         ensure_gui_environment()
                                         if os.path.isfile(LHZ_BIN):
                                             subprocess.run([LHZ_BIN, "toggle"], check=False)
-
-                                # Fn + L: Display Color Profile Cycle / Configurable Action
-                                # Strictly match Fn+L scancodes (0x012c, 0x012b). KEY_UNKNOWN_VPC (240)
-                                # is generic and also emitted by Fn+Up (0x0119), Fn+Down (0x011a), etc.
-                                elif last_scancode in (SCANCODE_FN_L_A, SCANCODE_FN_L_B):
+                                elif hk_action == "fn_l":
                                     if now - last_fn_l_time > 0.4:
                                         last_fn_l_time = now
                                         cfg, _ = load_config()
                                         cfg_l = cfg.get("fn_l") if "fn_l" in cfg else cfg.get("fn_l_command")
                                         default_l = {"action": "cycle", "exec": "lcolor cycle"}
                                         dispatch_hotkey("Fn+L", cfg_l, default_l)
-
-                                # Fn + N: Configurable Launcher / Utility
-                                elif code == KEY_FN_N or last_scancode == SCANCODE_FN_N:
+                                elif hk_action == "fn_n":
                                     if now - last_fn_n_time > 0.4:
                                         last_fn_n_time = now
                                         trigger_fn_n("Fn+N")

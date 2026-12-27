@@ -87,6 +87,7 @@ legion-linux-toolkit/
 │   ├── lbat
 │   ├── lcolor
 │   ├── legion_core.py       # Consolidated hardware & platform core library
+│   ├── legion_power.py      # Power/thermal/battery/NVIDIA GSP policy engine (pure stdlib)
 │   ├── legion-profile-osd
 │   ├── lhz
 │   ├── lmode
@@ -106,6 +107,8 @@ legion-linux-toolkit/
 ├── polkit/                  # Polkit rule for passwordless nvidia-powerd-resync.timer (/etc/polkit-1/rules.d/)
 │   └── 50-nvidia-powerd-resync.rules
 ├── systemd/                 # User & system units + sleep hook
+├── tests/                   # pytest suite for bin/legion_power.py (mutmut-verified)
+├── pyproject.toml           # Dev-only pytest/mutmut config (uv run; no runtime deps)
 │   ├── legion-profile-osd.service
 │   ├── system/
 │   │   ├── nvidia-powerd-resync.service

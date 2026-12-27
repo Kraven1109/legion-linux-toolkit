@@ -7,5 +7,6 @@ After=nvidia-resume.service systemd-suspend.service systemd-hibernate.service sy
 
 [Service]
 Type=oneshot
+ExecStartPre=-/usr/lib/systemd/system-sleep/nvidia-powerd-resync sync-gsp
 ExecStartPre=/usr/bin/systemctl reset-failed nvidia-powerd.service
 ExecStart=/usr/bin/systemctl restart nvidia-powerd.service

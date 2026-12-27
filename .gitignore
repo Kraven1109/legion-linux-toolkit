@@ -3,6 +3,10 @@ __pycache__/
 *.pyc
 *.pyo
 .DS_Store
+.venv/
+.pytest_cache/
+.coverage
+mutants/
 
 # Local AI agent configurations & directives (local only)
 .agents/

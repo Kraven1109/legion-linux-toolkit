@@ -27,146 +27,168 @@ import subprocess
 import re
 from typing import Dict, Any, Optional, Tuple, List
 
-# --- Hardware Paths & System Nodes ---
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-PLATFORM_PROFILE_NODE = "/sys/firmware/acpi/platform_profile"
-PLATFORM_PROFILE_CHOICES_NODE = "/sys/firmware/acpi/platform_profile_choices"
-CONSERVATION_MODE_NODE = "/sys/devices/pci0000:00/0000:00:1f.0/PNP0C09:00/VPC2004:00/conservation_mode"
-BATTERY_DIR = "/sys/class/power_supply/BAT0"
-BATTERY_CHARGE_TYPES_NODE = os.path.join(BATTERY_DIR, "charge_types")
-RAPL_ENERGY_NODE = "/sys/class/powercap/intel-rapl:0/energy_uj"
-RAPL_MMIO_DIR = "/sys/devices/virtual/powercap/intel-rapl-mmio/intel-rapl-mmio:0"
-RAPL_MMIO_PL1_NODE = os.path.join(RAPL_MMIO_DIR, "constraint_0_power_limit_uw")
-RAPL_MMIO_PL2_NODE = os.path.join(RAPL_MMIO_DIR, "constraint_1_power_limit_uw")
-TCC_OFFSET_NODE = "/sys/devices/pci0000:00/0000:00:04.0/tcc_offset_degree_celsius"
-TCC_TJMAX_C = 105
-TCC_OFFSET_BOUNDS = (0, 50)
-HOTKEY_NODE = "/dev/input/by-path/pci-0000:00:1f.0-platform-VPC2004:00-event"
+if __package__ == "bin":
+    from .legion_power import (
+        BATTERY_CHARGE_TYPES_NODE,
+        BATTERY_DIR,
+        CONFIG_DIR,
+        CONFIG_JSON_PATH,
+        CONFIG_JSONC_PATH,
+        CONSERVATION_MODE_NODE,
+        CROSS_LOAD_STATE_PATH,
+        DEFAULT_CROSS_LOAD_PROFILES,
+        DEFAULT_POWER_GUARD,
+        DEFAULT_RAPL_MMIO_BATTERY,
+        DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY,
+        DEFAULT_RAPL_MMIO_PROFILES,
+        DEFAULT_TCC_OFFSETS,
+        HOTKEY_NODE,
+        IPC_SOCKET_PATH,
+        KEY_COPILOT,
+        KEY_FN_N,
+        KEY_REFRESH_RATE_TOGGLE,
+        KEY_UNKNOWN_VPC,
+        LEGACY_CONSERVATION_GLOB,
+        NV_PERF_POWER_SOURCE_AC,
+        NV_PERF_POWER_SOURCE_BATTERY,
+        PCI_VENDOR_GLOB,
+        PLATFORM_PROFILE_CHOICES_NODE,
+        PLATFORM_PROFILE_NODE,
+        PLATFORM_PROFILES,
+        POWER_SUPPLY_GLOB,
+        RAPL_ENERGY_NODE,
+        RAPL_MMIO_DIR,
+        RAPL_MMIO_PL1_BOUNDS_W,
+        RAPL_MMIO_PL1_NODE,
+        RAPL_MMIO_PL2_BOUNDS_W,
+        RAPL_MMIO_PL2_NODE,
+        SCANCODE_FN_L_A,
+        SCANCODE_FN_L_B,
+        SCANCODE_FN_N,
+        TCC_OFFSET_BOUNDS,
+        TCC_OFFSET_NODE,
+        TCC_TJMAX_C,
+        _clamp_watts,
+        _nv_iowr,
+        _resolve_conservation_node,
+        auto_promote_low_power_on_ac,
+        classify_vpc_hotkey_press,
+        evaluate_cross_load_step,
+        evaluate_power_event_policy,
+        get_conservation_mode,
+        get_cross_load_profile_config,
+        get_cross_load_state,
+        get_nvidia_enforced_power_limit_w,
+        get_platform_profile,
+        get_power_guard_config,
+        get_rapl_mmio_limits,
+        get_tcc_offset,
+        is_ac_online,
+        is_nvidia_gpu_suspended,
+        load_config,
+        numlock_kcminputrc_value,
+        parse_charge_type,
+        parse_jsonc,
+        resolve_rapl_mmio_target,
+        send_daemon_ipc,
+        set_conservation_mode,
+        should_persist_numlock_state,
+        should_release_nvml_for_d3cold,
+        sync_nvidia_power_source,
+        sync_rapl_mmio,
+        sync_tcc_offset,
+        trigger_nvidia_powerd_resync,
+        verify_and_recover_gpu_tgp,
+        write_cross_load_state,
+        write_rapl_mmio_watts,
+    )
+else:
+    from legion_power import (
+        BATTERY_CHARGE_TYPES_NODE,
+        BATTERY_DIR,
+        CONFIG_DIR,
+        CONFIG_JSON_PATH,
+        CONFIG_JSONC_PATH,
+        CONSERVATION_MODE_NODE,
+        CROSS_LOAD_STATE_PATH,
+        DEFAULT_CROSS_LOAD_PROFILES,
+        DEFAULT_POWER_GUARD,
+        DEFAULT_RAPL_MMIO_BATTERY,
+        DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY,
+        DEFAULT_RAPL_MMIO_PROFILES,
+        DEFAULT_TCC_OFFSETS,
+        HOTKEY_NODE,
+        IPC_SOCKET_PATH,
+        KEY_COPILOT,
+        KEY_FN_N,
+        KEY_REFRESH_RATE_TOGGLE,
+        KEY_UNKNOWN_VPC,
+        LEGACY_CONSERVATION_GLOB,
+        NV_PERF_POWER_SOURCE_AC,
+        NV_PERF_POWER_SOURCE_BATTERY,
+        PCI_VENDOR_GLOB,
+        PLATFORM_PROFILE_CHOICES_NODE,
+        PLATFORM_PROFILE_NODE,
+        PLATFORM_PROFILES,
+        POWER_SUPPLY_GLOB,
+        RAPL_ENERGY_NODE,
+        RAPL_MMIO_DIR,
+        RAPL_MMIO_PL1_BOUNDS_W,
+        RAPL_MMIO_PL1_NODE,
+        RAPL_MMIO_PL2_BOUNDS_W,
+        RAPL_MMIO_PL2_NODE,
+        SCANCODE_FN_L_A,
+        SCANCODE_FN_L_B,
+        SCANCODE_FN_N,
+        TCC_OFFSET_BOUNDS,
+        TCC_OFFSET_NODE,
+        TCC_TJMAX_C,
+        _clamp_watts,
+        _nv_iowr,
+        _resolve_conservation_node,
+        auto_promote_low_power_on_ac,
+        classify_vpc_hotkey_press,
+        evaluate_cross_load_step,
+        evaluate_power_event_policy,
+        get_conservation_mode,
+        get_cross_load_profile_config,
+        get_cross_load_state,
+        get_nvidia_enforced_power_limit_w,
+        get_platform_profile,
+        get_power_guard_config,
+        get_rapl_mmio_limits,
+        get_tcc_offset,
+        is_ac_online,
+        is_nvidia_gpu_suspended,
+        load_config,
+        numlock_kcminputrc_value,
+        parse_charge_type,
+        parse_jsonc,
+        resolve_rapl_mmio_target,
+        send_daemon_ipc,
+        set_conservation_mode,
+        should_persist_numlock_state,
+        should_release_nvml_for_d3cold,
+        sync_nvidia_power_source,
+        sync_rapl_mmio,
+        sync_tcc_offset,
+        trigger_nvidia_powerd_resync,
+        verify_and_recover_gpu_tgp,
+        write_cross_load_state,
+        write_rapl_mmio_watts,
+    )
+
+# --- Display & Telemetry Asset Paths ---
 
 EXPECTED_PANEL_ID = "SDC420B"
-
-CONFIG_DIR = os.path.expanduser("~/.config/legion")
-CONFIG_JSONC_PATH = os.path.join(CONFIG_DIR, "config.jsonc")
-CONFIG_JSON_PATH = os.path.join(CONFIG_DIR, "config.json")
 CACHE_DIR = os.path.expanduser("~/.cache/legion")
 GPU_CACHE_FILE = os.path.join(CACHE_DIR, "gpu_info.json")
 ICON_DIR = os.path.expanduser("~/.local/share/icons/legion")
 COLOR_PROFILE_DIR = os.path.expanduser("~/.local/share/color/icc")
-_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-IPC_SOCKET_PATH = os.path.join(
-    _RUNTIME_DIR,
-    f"legion-profile-osd-{os.getuid()}.sock",
-)
-CROSS_LOAD_STATE_PATH = os.path.join(
-    _RUNTIME_DIR,
-    f"legion-crossload-{os.getuid()}.json",
-)
-
-# Conservative default MMIO RAPL limits (Watts) per ACPI platform_profile on AC power.
-# Addresses Linux kernel boot clamping on Arrow Lake-HX where intel-rapl-mmio:0 defaults to 30W/30W.
-DEFAULT_RAPL_MMIO_PROFILES: Dict[str, Dict[str, int]] = {
-    "low-power": {"pl1_w": 30, "pl2_w": 30},
-    "balanced": {"pl1_w": 45, "pl2_w": 55},
-    "performance": {"pl1_w": 65, "pl2_w": 75},
-    "max-power": {"pl1_w": 65, "pl2_w": 85},
-}
-DEFAULT_RAPL_MMIO_BATTERY: Dict[str, int] = {"pl1_w": 30, "pl2_w": 30}
-DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY: Dict[str, int] = {"pl1_w": 20, "pl2_w": 20}
-RAPL_MMIO_PL1_BOUNDS_W = (15, 165)
-RAPL_MMIO_PL2_BOUNDS_W = (15, 210)
-
-# Dynamic CPU+GPU Cross-Load Budget defaults (AC power).
-# Performance enforces a 200W combined ceiling while leaving CPU unrestricted at light GPU loads.
-# Extreme (max-power) omits the cap for dedicated cooling-pad usage.
-DEFAULT_CROSS_LOAD_PROFILES: Dict[str, Dict[str, int]] = {
-    "performance": {
-        "total_budget_w": 200,
-        "min_cpu_w": 30,
-        "gpu_engage_w": 115,
-        "gpu_release_w": 95,
-        "step_w": 5,
-    },
-}
-
-# Hardware Intel TCC activation offset (TjMax = 105 - offset_c).
-# Acts as a silicon-level thermal safety ceiling (85C in quiet/balanced/perf, 95C in extreme).
-DEFAULT_TCC_OFFSETS: Dict[str, int] = {
-    "low-power": 20,
-    "balanced": 20,
-    "performance": 20,
-    "max-power": 10,
-}
-
-# AC Power & GPU TGP Guard defaults (Legion Gen 10 SBIOS + nvidia-powerd).
-DEFAULT_POWER_GUARD: Dict[str, Any] = {
-    "promote_low_power_on_ac": True,
-    "min_perf_tgp_w": 140,
-}
-
-# --- Platform Power & Thermal Profile Definitions ---
-
-PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
-    "low-power": {
-        "id": "low-power",
-        "alias": "quiet",
-        "title": "Quiet Mode",
-        "led": "Blue",
-        "led_color_code": "\033[1;34m",
-        "msg": "🔵 Blue LED • Silent fans, power-saving",
-        "icon_file": "quiet.svg",
-        "fallback": "battery-charging",
-        "fallback_icon": "battery-charging",
-        "desc": "Silent fans, low power draw, battery-saving",
-    },
-    "balanced": {
-        "id": "balanced",
-        "alias": "balanced",
-        "title": "Balanced Mode",
-        "led": "White",
-        "led_color_code": "\033[1;37m",
-        "msg": "⚪ White LED • Dynamic auto power allocation",
-        "icon_file": "balanced.svg",
-        "fallback": "battery-profile-balanced",
-        "fallback_icon": "battery-profile-balanced",
-        "desc": "Dynamic auto power allocation",
-    },
-    "performance": {
-        "id": "performance",
-        "alias": "perf",
-        "title": "Performance Mode",
-        "led": "Red",
-        "led_color_code": "\033[1;31m",
-        "msg": "🔴 Red LED • Full 175W TGP & High CPU boost",
-        "icon_file": "performance.svg",
-        "fallback": "preferences-system-performance",
-        "fallback_icon": "preferences-system-performance",
-        "desc": "Full 175W TGP for RTX 5090 & high CPU boost",
-    },
-    "max-power": {
-        "id": "max-power",
-        "alias": "extreme",
-        "title": "Extreme Mode",
-        "led": "Purple",
-        "led_color_code": "\033[1;35m",
-        "msg": "🟣 Purple LED • Maximum fan curves & peak power",
-        "icon_file": "extreme.svg",
-        "fallback": "speedometer",
-        "fallback_icon": "speedometer",
-        "desc": "Max cooling fan curves & peak overclocking",
-    },
-    "custom": {
-        "id": "custom",
-        "alias": "custom",
-        "title": "Custom Mode",
-        "led": "Cyan",
-        "led_color_code": "\033[1;36m",
-        "msg": "Custom thermal envelope & curves",
-        "icon_file": "custom.svg",
-        "fallback": "preferences-system",
-        "fallback_icon": "preferences-system",
-        "desc": "Requires Lenovo Vantage EC tables [Disabled on Linux]",
-    },
-}
 
 # --- Calibrated Color Profile Definitions (Samsung SDC420B) ---
 
@@ -606,761 +628,6 @@ def get_active_display() -> Tuple[str, str]:
     """
     info = get_active_display_info()
     return info["output_name"], info["icc_profile_path"]
-
-
-def parse_charge_type(raw: str) -> Tuple[Optional[str], List[str]]:
-    """
-    Parses Linux power_supply charge_types sysfs value (e.g. 'Fast Standard [Long_Life]').
-    Returns (active_type, available_choices).
-    """
-    active: Optional[str] = None
-    choices: List[str] = []
-    for tok in raw.split():
-        if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
-            name = tok[1:-1]
-            active = name
-            choices.append(name)
-        else:
-            choices.append(tok)
-    return active, choices
-
-
-def _resolve_conservation_node() -> Tuple[str, str]:
-    """
-    Returns (node_path, kind) where kind is 'charge_types' (modern Linux power_supply ABI)
-    or 'legacy' (deprecated ideapad_acpi conservation_mode, used only when charge_types is absent).
-    """
-    if os.path.isfile(BATTERY_CHARGE_TYPES_NODE):
-        return BATTERY_CHARGE_TYPES_NODE, "charge_types"
-    node = CONSERVATION_MODE_NODE
-    if not os.path.isfile(node):
-        matches = glob.glob("/sys/devices/**/conservation_mode", recursive=True)
-        if matches:
-            node = matches[0]
-    return node, "legacy"
-
-
-def get_conservation_mode() -> Tuple[bool, str]:
-    """
-    Reads battery conservation mode state.
-    Uses BAT0/charge_types ('Long_Life' vs 'Standard'/'Fast') exclusively when available
-    to avoid deprecated ideapad_acpi conservation_mode warnings on Linux 7.x+.
-    Returns (is_active, node_path).
-    """
-    node, kind = _resolve_conservation_node()
-    if os.path.isfile(node):
-        try:
-            with open(node, "r") as f:
-                raw = f.read().strip()
-            if kind == "charge_types":
-                active, _ = parse_charge_type(raw)
-                return active == "Long_Life", node
-            return raw == "1", node
-        except OSError:
-            pass
-    return False, node
-
-
-def set_conservation_mode(enable: bool) -> Tuple[bool, str]:
-    """
-    Sets battery conservation mode and verifies sysfs read-back.
-    Returns (success, message).
-    """
-    node, kind = _resolve_conservation_node()
-    if not os.path.isfile(node):
-        return False, f"Battery charge node not found: {node}"
-    if not os.access(node, os.W_OK):
-        return False, f"Node not writable: {node}"
-
-    try:
-        if kind == "charge_types":
-            with open(node, "r") as f:
-                _, choices = parse_charge_type(f.read().strip())
-            target = "Long_Life" if enable else "Standard"
-            if target not in choices:
-                return False, f"Unsupported charge_type '{target}' (choices: {' '.join(choices)})"
-            with open(node, "w") as f:
-                f.write(target)
-            with open(node, "r") as f:
-                actual, _ = parse_charge_type(f.read().strip())
-            if actual != target:
-                return False, f"Read-back mismatch: expected {target}, got {actual}"
-            return True, "Conservation 80% ON" if enable else "Full Charge 100% ON"
-
-        target = "1" if enable else "0"
-        with open(node, "w") as f:
-            f.write(target)
-        with open(node, "r") as f:
-            actual = f.read().strip()
-        if actual != target:
-            return False, f"Read-back mismatch: expected {target}, got {actual}"
-        return True, "Conservation 80% ON" if enable else "Full Charge 100% ON"
-    except OSError as exc:
-        return False, f"Write failed: {exc.strerror or exc}"
-
-
-def get_platform_profile() -> Dict[str, Any]:
-    """Reads current ACPI platform_profile and returns enriched metadata."""
-    node = PLATFORM_PROFILE_NODE
-    raw = "unknown"
-    if os.path.isfile(node):
-        try:
-            with open(node, "r") as f:
-                raw = f.read().strip()
-        except Exception:
-            pass
-
-    prof = PLATFORM_PROFILES.get(raw, {
-        "id": raw,
-        "alias": raw,
-        "title": raw.capitalize() + " Mode",
-        "led": "Unknown",
-        "led_color_code": "\033[0m",
-        "msg": raw,
-        "icon_file": "balanced.svg",
-        "fallback_icon": "battery-profile-balanced",
-        "desc": raw,
-    })
-    return prof
-
-
-def parse_jsonc(text: str) -> Dict[str, Any]:
-    """
-    Parses JSON with single-line (//) and multi-line (/* */) comments,
-    preserving string literals and stripping trailing commas.
-    """
-    pattern = r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/'
-
-    def _replace(match):
-        if match.group(1):
-            return match.group(1)
-        return ""
-
-    cleaned = re.sub(pattern, _replace, text, flags=re.DOTALL)
-    cleaned = re.sub(r",\s*([\]}])", r"\1", cleaned)
-    return json.loads(cleaned)
-
-
-def load_config() -> Tuple[Dict[str, Any], Optional[str]]:
-    """
-    Reads configuration dynamically from ~/.config/legion/config.jsonc (or config.json).
-    Returns (config_dict, error_or_None).
-    """
-    for path in (CONFIG_JSONC_PATH, CONFIG_JSON_PATH):
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return parse_jsonc(f.read()), None
-            except Exception as e:
-                return {}, f"{os.path.basename(path)} error: {e}"
-    return {}, None
-
-
-def is_ac_online() -> bool:
-    """Returns True if any Mains AC power supply reports online=1, or True if none found."""
-    mains_found = False
-    for psy_dir in sorted(glob.glob("/sys/class/power_supply/*")):
-        type_p = os.path.join(psy_dir, "type")
-        online_p = os.path.join(psy_dir, "online")
-        if os.path.isfile(type_p) and os.path.isfile(online_p):
-            try:
-                with open(type_p, "r") as ft:
-                    if ft.read().strip().lower() == "mains":
-                        mains_found = True
-                        with open(online_p, "r") as fo:
-                            if fo.read().strip() == "1":
-                                return True
-            except Exception:
-                pass
-    return not mains_found
-
-
-def get_rapl_mmio_limits() -> Dict[str, Any]:
-    """Reads active MMIO RAPL PL1/PL2 power limits (Watts) from intel-rapl-mmio:0."""
-    res: Dict[str, Any] = {
-        "available": os.path.isdir(RAPL_MMIO_DIR),
-        "enabled": None,
-        "pl1_w": None,
-        "pl2_w": None,
-        "writable": False,
-    }
-    if not res["available"]:
-        return res
-
-    try:
-        en_p = os.path.join(RAPL_MMIO_DIR, "enabled")
-        if os.path.isfile(en_p):
-            with open(en_p, "r") as f:
-                res["enabled"] = f.read().strip() == "1"
-        if os.path.isfile(RAPL_MMIO_PL1_NODE):
-            with open(RAPL_MMIO_PL1_NODE, "r") as f:
-                res["pl1_w"] = round(int(f.read().strip()) / 1_000_000.0, 1)
-        if os.path.isfile(RAPL_MMIO_PL2_NODE):
-            with open(RAPL_MMIO_PL2_NODE, "r") as f:
-                res["pl2_w"] = round(int(f.read().strip()) / 1_000_000.0, 1)
-        res["writable"] = os.access(RAPL_MMIO_PL1_NODE, os.W_OK) and os.access(RAPL_MMIO_PL2_NODE, os.W_OK)
-    except Exception:
-        pass
-    return res
-
-
-def _clamp_watts(val: Any, bounds: Tuple[int, int], fallback: int) -> int:
-    try:
-        num = int(round(float(val)))
-    except (TypeError, ValueError):
-        num = fallback
-    return max(bounds[0], min(bounds[1], num))
-
-
-def write_rapl_mmio_watts(pl1_w: int, pl2_w: int) -> Dict[str, Any]:
-    """Writes explicit PL1/PL2 Watt limits to intel-rapl-mmio:0 idempotently."""
-    if not os.path.isfile(RAPL_MMIO_PL1_NODE) or not os.path.isfile(RAPL_MMIO_PL2_NODE):
-        return {"applied": False, "changed": False, "reason": "sysfs_missing"}
-
-    pl1_w = _clamp_watts(pl1_w, RAPL_MMIO_PL1_BOUNDS_W, 30)
-    pl2_w = _clamp_watts(pl2_w, RAPL_MMIO_PL2_BOUNDS_W, pl1_w)
-    if pl2_w < pl1_w:
-        pl2_w = pl1_w
-
-    if not (os.access(RAPL_MMIO_PL1_NODE, os.W_OK) and os.access(RAPL_MMIO_PL2_NODE, os.W_OK)):
-        return {"applied": False, "changed": False, "reason": "permission_denied"}
-
-    target_pl1_uw = pl1_w * 1_000_000
-    target_pl2_uw = pl2_w * 1_000_000
-
-    try:
-        with open(RAPL_MMIO_PL1_NODE, "r") as f1, open(RAPL_MMIO_PL2_NODE, "r") as f2:
-            cur_pl1_uw = int(f1.read().strip())
-            cur_pl2_uw = int(f2.read().strip())
-
-        if cur_pl1_uw == target_pl1_uw and cur_pl2_uw == target_pl2_uw:
-            return {"applied": True, "changed": False, "pl1_w": pl1_w, "pl2_w": pl2_w}
-
-        with open(RAPL_MMIO_PL1_NODE, "w") as f1:
-            f1.write(str(target_pl1_uw))
-        with open(RAPL_MMIO_PL2_NODE, "w") as f2:
-            f2.write(str(target_pl2_uw))
-
-        with open(RAPL_MMIO_PL1_NODE, "r") as f1, open(RAPL_MMIO_PL2_NODE, "r") as f2:
-            readback_pl1_uw = int(f1.read().strip())
-            readback_pl2_uw = int(f2.read().strip())
-
-        if readback_pl1_uw != target_pl1_uw or readback_pl2_uw != target_pl2_uw:
-            return {
-                "applied": False,
-                "changed": True,
-                "reason": "readback_mismatch",
-                "pl1_w": pl1_w,
-                "pl2_w": pl2_w,
-                "readback_pl1_w": readback_pl1_uw // 1_000_000,
-                "readback_pl2_w": readback_pl2_uw // 1_000_000,
-            }
-
-        return {"applied": True, "changed": True, "pl1_w": pl1_w, "pl2_w": pl2_w}
-    except Exception as e:
-        return {"applied": False, "changed": False, "reason": str(e)}
-
-
-def resolve_rapl_mmio_target(
-    profile_id: Optional[str] = None,
-    cfg: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Resolves the configured base MMIO RAPL PL1/PL2 limits for profile_id and AC state."""
-    if cfg is None:
-        cfg, _ = load_config()
-
-    rapl_cfg = cfg.get("rapl_mmio", {}) if isinstance(cfg, dict) else {}
-    if isinstance(rapl_cfg, dict) and rapl_cfg.get("enabled", True) is False:
-        return {"enabled": False, "reason": "disabled"}
-
-    if not profile_id and os.path.isfile(PLATFORM_PROFILE_NODE):
-        try:
-            with open(PLATFORM_PROFILE_NODE, "r") as f:
-                profile_id = f.read().strip()
-        except Exception:
-            profile_id = ""
-
-    default_entry = DEFAULT_RAPL_MMIO_PROFILES.get(profile_id or "")
-    if not default_entry:
-        return {"enabled": False, "reason": "unsupported_profile", "profile": profile_id}
-
-    profiles_cfg = rapl_cfg.get("profiles", {}) if isinstance(rapl_cfg, dict) else {}
-    prof_override = profiles_cfg.get(profile_id, {}) if isinstance(profiles_cfg, dict) else {}
-    if not isinstance(prof_override, dict):
-        prof_override = {}
-
-    pl1_w = _clamp_watts(
-        prof_override.get("pl1_w", default_entry["pl1_w"]),
-        RAPL_MMIO_PL1_BOUNDS_W,
-        default_entry["pl1_w"],
-    )
-    pl2_w = _clamp_watts(
-        prof_override.get("pl2_w", default_entry["pl2_w"]),
-        RAPL_MMIO_PL2_BOUNDS_W,
-        default_entry["pl2_w"],
-    )
-
-    ac_online = is_ac_online()
-    if not ac_online:
-        bat_cfg = rapl_cfg.get("battery", {}) if isinstance(rapl_cfg, dict) else {}
-        if not isinstance(bat_cfg, dict):
-            bat_cfg = {}
-        if profile_id == "low-power":
-            default_bat = DEFAULT_RAPL_MMIO_LOW_POWER_BATTERY
-            low_cfg = bat_cfg.get("low_power", {}) if isinstance(bat_cfg.get("low_power", {}), dict) else {}
-            bat_pl1_raw = low_cfg.get("pl1_w", default_bat["pl1_w"])
-            bat_pl2_raw = low_cfg.get("pl2_w", default_bat["pl2_w"])
-        else:
-            default_bat = DEFAULT_RAPL_MMIO_BATTERY
-            low_cfg = {}
-            bat_pl1_raw = bat_cfg.get("pl1_w", default_bat["pl1_w"])
-            bat_pl2_raw = bat_cfg.get("pl2_w", default_bat["pl2_w"])
-
-        bat_pl1 = _clamp_watts(
-            bat_pl1_raw,
-            RAPL_MMIO_PL1_BOUNDS_W,
-            default_bat["pl1_w"],
-        )
-        bat_pl2 = _clamp_watts(
-            bat_pl2_raw,
-            RAPL_MMIO_PL2_BOUNDS_W,
-            default_bat["pl2_w"],
-        )
-        pl1_w = min(pl1_w, bat_pl1)
-        pl2_w = min(pl2_w, bat_pl2)
-
-    if pl2_w < pl1_w:
-        pl2_w = pl1_w
-
-    return {
-        "enabled": True,
-        "profile": profile_id,
-        "ac_online": ac_online,
-        "pl1_w": pl1_w,
-        "pl2_w": pl2_w,
-    }
-
-
-def sync_rapl_mmio(profile_id: Optional[str] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """
-    Synchronizes intel-rapl-mmio:0 PL1/PL2 constraints to match the active ACPI platform_profile
-    and AC/battery power state. Safe, idempotent, and zero-overhead.
-    """
-    if not os.path.isfile(RAPL_MMIO_PL1_NODE) or not os.path.isfile(RAPL_MMIO_PL2_NODE):
-        return {"applied": False, "changed": False, "reason": "sysfs_missing"}
-
-    target = resolve_rapl_mmio_target(profile_id=profile_id, cfg=cfg)
-    if not target.get("enabled"):
-        return {
-            "applied": False,
-            "changed": False,
-            "reason": target.get("reason", "disabled"),
-            "profile": target.get("profile"),
-        }
-
-    res = write_rapl_mmio_watts(target["pl1_w"], target["pl2_w"])
-    res["profile"] = target["profile"]
-    res["ac_online"] = target["ac_online"]
-    return res
-
-
-def get_cross_load_profile_config(
-    profile_id: Optional[str] = None,
-    cfg: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Returns effective dynamic CPU+GPU cross-load budget settings for profile_id on AC power,
-    or None if cross-load budgeting is disabled or not configured for this profile/power state.
-    """
-    if not is_ac_online():
-        return None
-
-    if cfg is None:
-        cfg, _ = load_config()
-
-    cl_cfg = cfg.get("cross_load", {}) if isinstance(cfg, dict) else {}
-    if isinstance(cl_cfg, dict) and cl_cfg.get("enabled", True) is False:
-        return None
-
-    if not profile_id and os.path.isfile(PLATFORM_PROFILE_NODE):
-        try:
-            with open(PLATFORM_PROFILE_NODE, "r") as f:
-                profile_id = f.read().strip()
-        except Exception:
-            profile_id = ""
-
-    if not profile_id:
-        return None
-
-    # Allow user to explicitly disable a profile via null/false in config.json
-    profiles_cfg = cl_cfg.get("profiles", {}) if isinstance(cl_cfg, dict) else {}
-    if isinstance(profiles_cfg, dict) and profile_id in profiles_cfg:
-        raw_entry = profiles_cfg[profile_id]
-        if not raw_entry or raw_entry is False:
-            return None
-        if not isinstance(raw_entry, dict):
-            return None
-        base_defaults = DEFAULT_CROSS_LOAD_PROFILES.get(
-            profile_id,
-            {"total_budget_w": 200, "min_cpu_w": 30, "gpu_engage_w": 115, "gpu_release_w": 95, "step_w": 5},
-        )
-        merged = dict(base_defaults)
-        merged.update(raw_entry)
-    else:
-        default_entry = DEFAULT_CROSS_LOAD_PROFILES.get(profile_id)
-        if not default_entry:
-            return None
-        merged = dict(default_entry)
-
-    rapl_target = resolve_rapl_mmio_target(profile_id=profile_id, cfg=cfg)
-    if not rapl_target.get("enabled"):
-        return None
-
-    base_pl1 = rapl_target["pl1_w"]
-    base_pl2 = rapl_target["pl2_w"]
-    total_budget_w = _clamp_watts(merged.get("total_budget_w", 200), (100, 300), 200)
-    min_cpu_w = _clamp_watts(merged.get("min_cpu_w", 30), (15, base_pl1), min(30, base_pl1))
-    gpu_engage_w = _clamp_watts(merged.get("gpu_engage_w", 115), (40, 200), 115)
-    gpu_release_w = _clamp_watts(merged.get("gpu_release_w", 95), (25, gpu_engage_w), min(95, gpu_engage_w))
-    step_w = _clamp_watts(merged.get("step_w", 5), (1, 15), 5)
-
-    return {
-        "profile": profile_id,
-        "total_budget_w": total_budget_w,
-        "min_cpu_w": min_cpu_w,
-        "gpu_engage_w": gpu_engage_w,
-        "gpu_release_w": gpu_release_w,
-        "step_w": step_w,
-        "base_pl1_w": base_pl1,
-        "base_pl2_w": base_pl2,
-    }
-
-
-def write_cross_load_state(state: Optional[Dict[str, Any]]) -> None:
-    """Atomically writes live cross-load governor status to XDG_RUNTIME_DIR (tmpfs)."""
-    try:
-        if state is None:
-            if os.path.exists(CROSS_LOAD_STATE_PATH):
-                os.unlink(CROSS_LOAD_STATE_PATH)
-            return
-        os.makedirs(os.path.dirname(CROSS_LOAD_STATE_PATH), exist_ok=True)
-        tmp_path = f"{CROSS_LOAD_STATE_PATH}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp_path, CROSS_LOAD_STATE_PATH)
-    except Exception:
-        pass
-
-
-def get_cross_load_state() -> Optional[Dict[str, Any]]:
-    """Reads live cross-load governor status written by legion-profile-osd."""
-    if not os.path.isfile(CROSS_LOAD_STATE_PATH):
-        return None
-    try:
-        with open(CROSS_LOAD_STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return None
-        pid = data.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            if not os.path.exists(f"/proc/{pid}"):
-                return None
-        return data
-    except Exception:
-        return None
-
-
-def get_tcc_offset() -> Dict[str, Any]:
-    """Reads Intel TCC activation offset (TjMax = 105 - offset_c) from proc_thermal_pci sysfs."""
-    res: Dict[str, Any] = {
-        "available": os.path.isfile(TCC_OFFSET_NODE),
-        "offset_c": None,
-        "tjmax_c": None,
-        "writable": False,
-    }
-    if not res["available"]:
-        return res
-    try:
-        with open(TCC_OFFSET_NODE, "r") as f:
-            off = int(f.read().strip())
-        res["offset_c"] = off
-        res["tjmax_c"] = TCC_TJMAX_C - off
-        res["writable"] = os.access(TCC_OFFSET_NODE, os.W_OK)
-    except Exception:
-        pass
-    return res
-
-
-def sync_tcc_offset(profile_id: Optional[str] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """
-    Synchronizes Intel TCC activation offset (silicon thermal ceiling) for the active profile.
-    Gracefully reports 'bios_locked' or 'permission_denied' without failing callers.
-    """
-    if not os.path.isfile(TCC_OFFSET_NODE):
-        return {"applied": False, "changed": False, "reason": "sysfs_missing"}
-
-    if cfg is None:
-        cfg, _ = load_config()
-
-    tcc_cfg = cfg.get("tcc_offset", {}) if isinstance(cfg, dict) else {}
-    if isinstance(tcc_cfg, dict) and tcc_cfg.get("enabled", True) is False:
-        return {"applied": False, "changed": False, "reason": "disabled"}
-
-    if not profile_id and os.path.isfile(PLATFORM_PROFILE_NODE):
-        try:
-            with open(PLATFORM_PROFILE_NODE, "r") as f:
-                profile_id = f.read().strip()
-        except Exception:
-            profile_id = ""
-
-    default_off = DEFAULT_TCC_OFFSETS.get(profile_id or "")
-    if default_off is None:
-        return {"applied": False, "changed": False, "reason": "unsupported_profile", "profile": profile_id}
-
-    profiles_cfg = tcc_cfg.get("profiles", {}) if isinstance(tcc_cfg, dict) else {}
-    raw_off = profiles_cfg.get(profile_id, default_off) if isinstance(profiles_cfg, dict) else default_off
-    if raw_off is None or raw_off is False:
-        return {"applied": False, "changed": False, "reason": "profile_disabled", "profile": profile_id}
-
-    target_off = _clamp_watts(raw_off, TCC_OFFSET_BOUNDS, default_off)
-    if not os.access(TCC_OFFSET_NODE, os.W_OK):
-        return {"applied": False, "changed": False, "reason": "permission_denied", "profile": profile_id}
-
-    try:
-        with open(TCC_OFFSET_NODE, "r") as f:
-            cur_off = int(f.read().strip())
-        if cur_off == target_off:
-            return {
-                "applied": True,
-                "changed": False,
-                "profile": profile_id,
-                "offset_c": target_off,
-                "tjmax_c": TCC_TJMAX_C - target_off,
-            }
-        with open(TCC_OFFSET_NODE, "w") as f:
-            f.write(str(target_off))
-        with open(TCC_OFFSET_NODE, "r") as f:
-            verified_off = int(f.read().strip())
-        if verified_off != target_off:
-            return {
-                "applied": False,
-                "changed": False,
-                "reason": "bios_locked",
-                "profile": profile_id,
-                "offset_c": verified_off,
-                "tjmax_c": TCC_TJMAX_C - verified_off,
-            }
-        return {
-            "applied": True,
-            "changed": True,
-            "profile": profile_id,
-            "offset_c": verified_off,
-            "tjmax_c": TCC_TJMAX_C - verified_off,
-        }
-    except PermissionError:
-        return {"applied": False, "changed": False, "reason": "bios_locked", "profile": profile_id}
-    except OSError as e:
-        return {"applied": False, "changed": False, "reason": f"os_error:{e.errno}", "profile": profile_id}
-
-
-def get_power_guard_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Reads AC power & GPU TGP guard settings from config.jsonc/config.json."""
-    if cfg is None:
-        cfg, _ = load_config()
-    raw = cfg.get("power_guard", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(raw, dict):
-        raw = {}
-    promote = raw.get("promote_low_power_on_ac", DEFAULT_POWER_GUARD["promote_low_power_on_ac"])
-    min_tgp = _clamp_watts(
-        raw.get("min_perf_tgp_w", DEFAULT_POWER_GUARD["min_perf_tgp_w"]),
-        (80, 175),
-        DEFAULT_POWER_GUARD["min_perf_tgp_w"],
-    )
-    return {
-        "promote_low_power_on_ac": bool(promote),
-        "min_perf_tgp_w": min_tgp,
-    }
-
-
-def get_nvidia_enforced_power_limit_w() -> Optional[float]:
-    """
-    Queries current GPU enforced.power.limit (W) via nvidia-smi without ever waking a
-    D3cold-suspended dGPU or leaking an NVML handle in a long-lived daemon process.
-    """
-    if is_nvidia_gpu_suspended():
-        return None
-    smi = shutil.which("nvidia-smi")
-    if not smi:
-        return None
-    try:
-        res = subprocess.run(
-            [smi, "--query-gpu=enforced.power.limit", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if res.returncode != 0:
-            return None
-        first_line = (res.stdout or "").strip().splitlines()[0].strip()
-        return float(first_line)
-    except Exception:
-        return None
-
-
-def trigger_nvidia_powerd_resync() -> bool:
-    """
-    Non-interactively arms the debounced system nvidia-powerd-resync.timer on AC power.
-    Returns True if started (requires polkit/50-nvidia-powerd-resync.rules for non-root).
-    """
-    if not is_ac_online():
-        return False
-    systemctl = shutil.which("systemctl")
-    if not systemctl:
-        return False
-    try:
-        res = subprocess.run(
-            [systemctl, "--no-ask-password", "start", "--no-block", "nvidia-powerd-resync.timer"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
-
-
-def auto_promote_low_power_on_ac(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """
-    On Battery -> AC transition or S3 resume onto AC, promotes 'low-power' (e.g. set by
-    LowBattery power-saver) to 'balanced' so the system does not stay silently capped
-    at Quiet TGP on AC. Manual low-power selection while already on AC is untouched.
-    """
-    pg = get_power_guard_config(cfg)
-    if not pg["promote_low_power_on_ac"] or not is_ac_online():
-        return {"promoted": False, "reason": "disabled_or_battery"}
-
-    if not os.path.isfile(PLATFORM_PROFILE_NODE):
-        return {"promoted": False, "reason": "sysfs_missing"}
-    try:
-        with open(PLATFORM_PROFILE_NODE, "r") as f:
-            cur = f.read().strip()
-    except Exception:
-        return {"promoted": False, "reason": "read_error"}
-
-    if cur != "low-power":
-        return {"promoted": False, "profile": cur, "reason": "not_low_power"}
-
-    choices_node = "/sys/firmware/acpi/platform_profile_choices"
-    if os.path.isfile(choices_node):
-        try:
-            with open(choices_node, "r") as f:
-                choices = f.read().split()
-            if "balanced" not in choices:
-                return {"promoted": False, "profile": cur, "reason": "balanced_unsupported"}
-        except Exception:
-            pass
-
-    if not os.access(PLATFORM_PROFILE_NODE, os.W_OK):
-        return {"promoted": False, "profile": cur, "reason": "permission_denied"}
-
-    try:
-        with open(PLATFORM_PROFILE_NODE, "w") as f:
-            f.write("balanced")
-        return {"promoted": True, "from": "low-power", "profile": "balanced"}
-    except Exception as e:
-        return {"promoted": False, "profile": cur, "reason": f"write_error:{e}"}
-
-
-def verify_and_recover_gpu_tgp(
-    profile_id: Optional[str] = None,
-    cfg: Optional[Dict[str, Any]] = None,
-    force_cycle: bool = False,
-) -> Dict[str, Any]:
-    """
-    Verifies GPU enforced.power.limit when in performance/max-power on AC (without waking
-    a D3cold GPU). If stuck below min_perf_tgp_w (or force_cycle=True), cycles
-    balanced -> target profile on platform_profile and arms nvidia-powerd-resync.timer.
-    """
-    if not is_ac_online():
-        return {"checked": False, "ok": True, "recovered": False, "reason": "battery"}
-
-    if not profile_id and os.path.isfile(PLATFORM_PROFILE_NODE):
-        try:
-            with open(PLATFORM_PROFILE_NODE, "r") as f:
-                profile_id = f.read().strip()
-        except Exception:
-            profile_id = ""
-
-    if not force_cycle and profile_id not in ("performance", "max-power"):
-        return {"checked": False, "ok": True, "recovered": False, "reason": "profile_not_high_tgp", "profile": profile_id}
-
-    if not force_cycle and is_nvidia_gpu_suspended():
-        return {"checked": False, "ok": True, "recovered": False, "reason": "d3cold", "profile": profile_id}
-
-    pg = get_power_guard_config(cfg)
-    min_tgp_w = pg["min_perf_tgp_w"]
-    before_w = get_nvidia_enforced_power_limit_w()
-
-    if not force_cycle and (before_w is None or before_w >= min_tgp_w):
-        return {
-            "checked": before_w is not None,
-            "ok": True,
-            "recovered": False,
-            "enforced_w": before_w,
-            "min_tgp_w": min_tgp_w,
-            "profile": profile_id,
-        }
-
-    cycled = False
-    if profile_id in ("performance", "max-power") and os.access(PLATFORM_PROFILE_NODE, os.W_OK):
-        try:
-            with open(PLATFORM_PROFILE_NODE, "w") as f:
-                f.write("balanced")
-            time.sleep(0.25)
-            with open(PLATFORM_PROFILE_NODE, "w") as f:
-                f.write(profile_id)
-            time.sleep(0.4)
-            cycled = True
-        except Exception:
-            cycled = False
-
-    resync_triggered = trigger_nvidia_powerd_resync()
-    after_w = get_nvidia_enforced_power_limit_w()
-    ok_now = (after_w is None) or (after_w >= min_tgp_w)
-    return {
-        "checked": True,
-        "ok": ok_now,
-        "recovered": cycled or resync_triggered,
-        "cycled": cycled,
-        "resync_triggered": resync_triggered,
-        "before_w": before_w,
-        "after_w": after_w,
-        "min_tgp_w": min_tgp_w,
-        "profile": profile_id,
-    }
-
-
-def send_daemon_ipc(cmd: str) -> bool:
-    """Sends a fire-and-forget datagram command to legion-profile-osd IPC socket."""
-    if not os.path.exists(IPC_SOCKET_PATH):
-        return False
-    sock = None
-    try:
-        import socket as _sock
-        sock = _sock.socket(_sock.AF_UNIX, _sock.SOCK_DGRAM)
-        sock.setblocking(False)
-        sock.sendto(cmd.encode("utf-8"), IPC_SOCKET_PATH)
-        return True
-    except Exception:
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
 
 
 _HWMON_BY_NAME_CACHE: Dict[str, List[str]] = {}
@@ -2053,37 +1320,6 @@ def get_daemon_status() -> Dict[str, Any]:
     except Exception:
         pass
     return res
-
-
-_NVIDIA_RUNTIME_STATUS_NODE: Optional[str] = None
-
-
-def is_nvidia_gpu_suspended() -> bool:
-    """Checks sysfs to determine if the discrete NVIDIA GPU is in PCIe runtime suspend (D3cold)."""
-    global _NVIDIA_RUNTIME_STATUS_NODE
-    if _NVIDIA_RUNTIME_STATUS_NODE and os.path.isfile(_NVIDIA_RUNTIME_STATUS_NODE):
-        try:
-            with open(_NVIDIA_RUNTIME_STATUS_NODE, "r") as sf:
-                return sf.read().strip().lower() in ("suspended", "suspending")
-        except Exception:
-            _NVIDIA_RUNTIME_STATUS_NODE = None
-
-    for v_path in glob.glob("/sys/bus/pci/devices/*/vendor"):
-        try:
-            with open(v_path, "r") as f:
-                if f.read().strip().lower() == "0x10de":
-                    dev_dir = os.path.dirname(v_path)
-                    cl_path = os.path.join(dev_dir, "class")
-                    with open(cl_path, "r") as cf:
-                        if cf.read().strip().startswith("0x03"):
-                            st_path = os.path.join(dev_dir, "power", "runtime_status")
-                            if os.path.isfile(st_path):
-                                _NVIDIA_RUNTIME_STATUS_NODE = st_path
-                                with open(st_path, "r") as sf:
-                                    return sf.read().strip().lower() in ("suspended", "suspending")
-        except Exception:
-            pass
-    return False
 
 
 def _save_gpu_cache(data: Dict[str, Any]):
