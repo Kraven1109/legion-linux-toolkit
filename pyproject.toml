@@ -17,7 +17,7 @@ addopts = ["-q"]
 
 [tool.mutmut]
 source_paths = ["bin"]
-only_mutate = ["bin/legion_power.py"]
+only_mutate = ["bin/legion_power.py", "bin/legion_display.py"]
 also_copy = ["systemd/"]
 mutate_only_covered_lines = false
 pytest_add_cli_args_test_selection = ["tests"]
